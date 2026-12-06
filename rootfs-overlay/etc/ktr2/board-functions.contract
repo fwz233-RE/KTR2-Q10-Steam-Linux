@@ -1,0 +1,10 @@
+version=ktr2-board-functions-v1
+# These entries are capability contracts, not automatic probe requests.
+gpu_module=mali_kbase_mt6878_r44.ko
+mali_firmware=mali_csffw.bin
+gpu_userspace=must-pass-non-software-egl-or-vulkan-diagnostic
+audio_playback=ktr2-audio-play --test
+audio_capture=ktr2-audio-record --test 3
+input_capture=ktr2-input-capture --list
+suspend=ktr2-suspend
+boot_policy=observe-only-no-automatic-tests

@@ -1,0 +1,71 @@
+#!/bin/busybox sh
+# wpa_cli action hook: runs dhclient only after WPA association completes,
+# stores leases/pid in tmpfs so read-only root never causes DHCPDECLINE,
+# and optionally syncs wall clock over HTTP Date header if RTC is unset.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+BB=/bin/busybox
+IFACE="${1:-}"
+EVENT="${2:-}"
+LOG=/run/ktr2/wifi.log
+PIDFILE=/run/ktr2/dhclient.pid
+LEASEFILE=/run/ktr2/dhclient.leases
+
+[ -n "$IFACE" ] || exit 0
+$BB mkdir -p /run/ktr2 /run/ktr2/dhcp 2>/dev/null || true
+
+stop_dhcp() {
+    if [ -r "$PIDFILE" ]; then
+        old_pid="$($BB cat "$PIDFILE" 2>/dev/null || true)"
+        case "$old_pid" in
+            ''|*[!0-9]*) ;;
+            *) $BB kill "$old_pid" 2>/dev/null || true ;;
+        esac
+        $BB rm -f "$PIDFILE"
+    fi
+}
+
+sync_time_if_unset() {
+    year="$($BB date +%Y 2>/dev/null || echo 1970)"
+    case "$year" in ''|*[!0-9]*) year=1970 ;; esac
+    [ "$year" -ge 2025 ] && return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 - <<'PY' >> "$LOG" 2>&1 &
+import email.utils, os, subprocess, time, urllib.request
+for _ in range(10):
+    time.sleep(2)
+    for url in ('http://connectivitycheck.gstatic.com/generate_204', 'http://captive.apple.com/hotspot-detect.html'):
+        try:
+            req = urllib.request.Request(url, method='HEAD')
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                hdr = resp.headers.get('Date')
+                if hdr:
+                    dt = email.utils.parsedate_to_datetime(hdr)
+                    ts = int(dt.timestamp())
+                    if ts > 1735689600:
+                        subprocess.run(['/bin/busybox', 'date', '-u', '-s', '@' + str(ts)], check=False)
+                        print('wifi-hook: clock synced from HTTP Date:', hdr, flush=True)
+                        raise SystemExit(0)
+        except Exception:
+            continue
+PY
+}
+
+case "$EVENT" in
+    CONNECTED)
+        $BB printf 'wifi-hook event=CONNECTED iface=%s\n' "$IFACE" >> "$LOG"
+        stop_dhcp
+        [ -f /run/ktr2/resolv.conf ] || {
+            $BB printf 'nameserver 223.5.5.5\nnameserver 1.1.1.1\n' > /run/ktr2/resolv.conf
+            $BB chmod 0644 /run/ktr2/resolv.conf
+        }
+        if command -v dhclient >/dev/null 2>&1; then
+            dhclient -nw -v -lf "$LEASEFILE" -pf "$PIDFILE" "$IFACE" >> "$LOG" 2>&1 &
+        fi
+        sync_time_if_unset
+        ;;
+    DISCONNECTED)
+        $BB printf 'wifi-hook event=DISCONNECTED iface=%s\n' "$IFACE" >> "$LOG"
+        stop_dhcp
+        ;;
+esac
+exit 0

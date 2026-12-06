@@ -1,0 +1,39 @@
+#!/bin/busybox sh
+# Seed the fixed Q10 inputs before Weston. This does not manage hotplug.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+BB=/bin/busybox
+[ "$($BB id -u)" = 0 ] || exit 1
+[ "$(findmnt -n -o FSTYPE --target /run)" = tmpfs ] || exit 1
+[ ! -S /run/udev/control ] || { echo 'udev is active; retaining its metadata'; exit 0; }
+$BB mkdir -p /run/udev/data /run/udev/tags/seat || exit 1
+$BB chmod 0755 /run/udev /run/udev/data /run/udev/tags /run/udev/tags/seat || exit 1
+for path in /sys/class/input/event*; do
+    [ -r "$path/device/name" ] && [ -r "$path/dev" ] || continue
+    event="${path##*/}"
+    [ -c "/dev/input/$event" ] || continue
+    name="$($BB cat "$path/device/name")"
+    case "$name" in
+        synaptics_dsx)
+            # Handled directly by ktr2-inputd with rotate-270 transform into
+            # Gamescope Xwayland :0; exclude from Weston seat0 to prevent
+            # unrotated nested wl_touch events from conflicting.
+            $BB printf 'skipped event=%s name=%s managed-by=ktr2-inputd\n' "$event" "$name"
+            continue ;;
+        gpio-keys|mtk-pmic-keys) property=ID_INPUT_KEY ;;
+        'KT Controller'|'KTR2 Hotkey Pad') property=ID_INPUT_JOYSTICK ;;
+        *) $BB printf 'skipped event=%s unknown-device\n' "$event"; continue ;;
+    esac
+    devnum="$($BB cat "$path/dev")"
+    case "$devnum" in 13:*) minor="${devnum#13:}" ;; *) continue ;; esac
+    case "$minor" in ''|*[!0-9]*) continue ;; esac
+    db="/run/udev/data/c${devnum}"
+    {
+        $BB printf 'I:1\nE:ID_INPUT=1\nE:%s=1\nE:ID_SEAT=seat0\n' "$property"
+        # Weston applies output rotation to absolute coordinates itself.
+        [ "$property" != ID_INPUT_TOUCHSCREEN ] || $BB printf 'E:WL_OUTPUT=DSI-1\n'
+        $BB printf 'G:seat\nQ:seat\nV:1\n'
+    } > "$db" || exit 1
+    : > "/run/udev/tags/seat/c${devnum}" || exit 1
+    $BB chmod 0644 "$db" "/run/udev/tags/seat/c${devnum}" || exit 1
+    $BB printf 'event=%s name=%s property=%s\n' "$event" "$name" "$property"
+done

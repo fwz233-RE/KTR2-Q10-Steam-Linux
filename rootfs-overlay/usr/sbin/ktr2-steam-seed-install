@@ -1,0 +1,186 @@
+#!/bin/busybox sh
+exec /usr/bin/python3 -I - "$@" <<'PY'
+import ctypes
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+MOUNT = '/run/media/steam'
+HOME = MOUNT + '/home/ktr2'
+SEED = '/opt/ktr2/steam-seed.tar.gz'
+HASH = '3c880c077e90ff48c3ce696685cab9083a098b2a26b95163377f004b14cad33e'
+REGULAR_BYTES = 2747344027
+VERSION = '1788652215'
+MARKER = 'version=' + VERSION + '\nsha256=' + HASH + '\n'
+STATUS = '/run/ktr2/steam-seed.status'
+
+def require(ok, reason):
+    if not ok:
+        raise RuntimeError(reason)
+
+def directory(path, uid=0):
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    info = os.fstat(fd)
+    require(info.st_uid == uid and not info.st_mode & 0o022, 'unsafe-directory:' + path)
+    return fd
+
+def user():
+    os.setgroups([])
+    os.setgid(1000)
+    os.setuid(1000)
+    os.umask(0o077)
+
+def share_directory():
+    # Resolve user-controlled paths only as that user, one component at a time.
+    os.chdir(HOME)
+    for name in ('.local', 'share'):
+        fd = directory(name, 1000)
+        os.fchdir(fd)
+        os.close(fd)
+    return os.open('.', os.O_DIRECTORY | os.O_RDONLY)
+
+def child_call(action):
+    pid = os.fork()
+    if pid == 0:
+        try:
+            user()
+            action()
+            os._exit(0)
+        except Exception as error:
+            print('steam-seed child: ' + str(error), file=sys.stderr, flush=True)
+            os._exit(1)
+    require(os.waitpid(pid, 0)[1] == 0, 'user-operation-failed')
+
+def check_destination():
+    share_directory()
+    if os.path.lexists('Steam'):
+        fd = directory('Steam', 1000)
+        try:
+            require(not os.listdir(fd), 'existing-Steam-refused')
+        finally:
+            os.close(fd)
+
+def expanded_regular_bytes(root):
+    total = 0
+    inodes = set()
+    for parent, dirs, files in os.walk(root, followlinks=False):
+        if os.path.abspath(parent) == os.path.abspath(root):
+            dirs[:] = [name for name in dirs if name != 'package']
+        for name in dirs + files:
+            path = os.path.join(parent, name)
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode):
+                # Preserve Steam's archive links; normalization never follows them.
+                continue
+            require(stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode), 'special-seed-entry')
+            if stat.S_ISREG(info.st_mode):
+                inode = (info.st_dev, info.st_ino)
+                if inode not in inodes:
+                    inodes.add(inode)
+                    total += info.st_size
+                os.chmod(path, 0o755 if info.st_mode & 0o111 else 0o644)
+            else:
+                os.chmod(path, 0o755)
+    return total
+
+def extract_and_publish(seedfd, publishfd):
+    os.fchdir(publishfd)
+    os.mkdir('Steam', 0o700)
+    # GNU tar runs with numeric uid/gid 1000, cannot create privileged files,
+    # and never restores archive owners, ACLs, xattrs or privileged modes.
+    os.lseek(seedfd, 0, os.SEEK_SET)
+    subprocess.run(['/bin/tar', '--extract', '--gzip', '--file=-', '--directory=Steam',
+                    '--no-same-owner', '--no-same-permissions', '--delay-directory-restore'],
+                   stdin=seedfd, check=True)
+    require(expanded_regular_bytes('Steam') == REGULAR_BYTES, 'seed-expanded-size-mismatch')
+    require(not os.path.lexists('Steam/.ktr2-seed-installed'), 'seed-marker-collision')
+    fd = os.open('Steam/.ktr2-seed-installed', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, 'w') as marker:
+        marker.write(MARKER)
+        marker.flush()
+        os.fsync(marker.fileno())
+    os.chmod('Steam', 0o755)
+    dest = share_directory()
+    if os.path.lexists('Steam'):
+        # Remove only an empty directory, with user credentials. A concurrent
+        # replacement can only cause failure; publication never overwrites.
+        os.rmdir('Steam')
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = libc.renameat2
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    require(rename(publishfd, b'Steam', dest, b'Steam', 1) == 0,
+            'atomic-publish-failed:' + str(ctypes.get_errno()))
+    os.fsync(dest)
+    os.close(dest)
+
+def main():
+    require(os.geteuid() == 0 and len(sys.argv) == 1, 'installer-requires-root-no-arguments')
+    # Independently probe actual root/tail superblocks, mount identity and loop
+    # bounds every time, including when a user has planted an install marker.
+    subprocess.run(['/usr/sbin/ktr2-steam-storage', '--check'], check=True)
+    for path in (MOUNT, MOUNT + '/home', MOUNT + '/.ktr2'):
+        os.close(directory(path))
+    lock = os.open(MOUNT + '/.ktr2/seed.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    info = os.fstat(lock)
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+            and not info.st_mode & 0o077, 'unsafe-lock')
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    # The authoritative marker is in the root namespace, never user Steam data.
+    marker = Path(MOUNT + '/.ktr2/seed-installed')
+    if marker.exists() or marker.is_symlink():
+        fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd) as record:
+            info = os.fstat(record.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                    and not info.st_mode & 0o022 and record.read(256) == MARKER, 'invalid-install-record')
+        Path(STATUS).write_text('state=already-installed\n')
+        return
+    child_call(check_destination)
+    seedfd = os.open(SEED, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    info = os.fstat(seedfd)
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022, 'unsafe-seed')
+    digest = hashlib.sha256()
+    while True:
+        block = os.read(seedfd, 1024 * 1024)
+        if not block:
+            break
+        digest.update(block)
+    require(digest.hexdigest() == HASH, 'seed-hash-mismatch')
+    fs = os.statvfs(MOUNT)
+    require(fs.f_bavail * fs.f_frsize >= REGULAR_BYTES + 512 * 1024 * 1024, 'insufficient-capacity')
+    stage = tempfile.mkdtemp(prefix='seed-', dir=MOUNT + '/.ktr2')
+    try:
+        # Parent remains root:0700. Child receives a cwd/fd inside it, so no
+        # other user process can traverse the staging pathname during extraction.
+        os.mkdir(stage + '/publish', 0o700)
+        os.chown(stage + '/publish', 1000, 1000)
+        publishfd = os.open(stage + '/publish', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            child_call(lambda: extract_and_publish(seedfd, publishfd))
+        finally:
+            os.close(publishfd)
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w') as record:
+            record.write(MARKER)
+            record.flush()
+            os.fsync(record.fileno())
+    finally:
+        os.close(seedfd)
+        # Only this invocation's private staging directory; rmtree is fd-safe.
+        require(shutil.rmtree.avoids_symlink_attacks, 'unsafe-rmtree-platform')
+        shutil.rmtree(stage)
+    Path(STATUS).write_text('state=installed version=' + VERSION + '\n')
+
+try:
+    main()
+except Exception as error:
+    print('steam-seed: ' + str(error), file=sys.stderr)
+    sys.exit(1)
+PY

@@ -1,0 +1,29 @@
+#!/bin/busybox sh
+# Explicit, finite microphone capture. Boot never invokes this script.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[ -r /run/ktr2/asound.conf ] && export ALSA_CONFIG_PATH=/run/ktr2/asound.conf
+case "${1:-}" in
+    --list)
+        exec arecord -l
+        ;;
+    --test)
+        seconds="${2:-3}"
+        case "$seconds" in ''|*[!0-9]*) echo 'Seconds must be an integer 1..30' >&2; exit 2 ;; esac
+        [ "$seconds" -ge 1 ] && [ "$seconds" -le 30 ] || { echo 'Seconds must be 1..30' >&2; exit 2; }
+        mkdir -p /run/ktr2 || exit 1
+        output=/run/ktr2/mic-test.wav
+        rm -f "$output"
+        arecord -D default -d "$seconds" -f S16_LE -r 48000 -c 1 "$output" > /run/ktr2/audio-record.log 2>&1
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            arecord -D default -d "$seconds" -f S16_LE -r 16000 -c 1 "$output" >> /run/ktr2/audio-record.log 2>&1
+            rc=$?
+        fi
+        printf 'recording=%s seconds=%s rc=%s\n' "$output" "$seconds" "$rc" >> /run/ktr2/audio-record.log
+        exit "$rc"
+        ;;
+    *)
+        echo 'Usage: ktr2-audio-record --list | --test [seconds 1..30]' >&2
+        exit 2
+        ;;
+esac

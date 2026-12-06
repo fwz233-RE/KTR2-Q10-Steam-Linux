@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""
+ktr2-battery-daemon — Userspace fuel gauge daemon for MT6878 / MT6375 on Q10.
+
+The stock Android GKI mt6375-battery kernel driver leaves capacity=-1 until a
+userspace gauge daemon computes SOC from the hardware coulomb counter + OCV
+tables and writes uisoc (0.01% units) and init_done=1.
+"""
+import os
+import signal
+import struct
+import sys
+import time
+
+DT_GAUGE = "/proc/device-tree/soc/i2c@11280000/mt6375@34/mtk-gauge"
+PSY_BAT = "/sys/class/power_supply/battery"
+PSY_GAUGE = "/sys/class/power_supply/mtk-gauge"
+PSY_CHG = "/sys/class/power_supply/primary_chg"
+STATUS_FILE = "/run/ktr2/battery.status"
+
+RUNNING = True
+
+
+def _stop(_signum, _frame):
+    global RUNNING
+    RUNNING = False
+
+
+def read_int(path, default=None):
+    try:
+        with open(path, "r") as f:
+            return int(f.read().strip())
+    except Exception:
+        return default
+
+
+def read_str(path, default=""):
+    try:
+        with open(path, "r") as f:
+            return f.read().strip()
+    except Exception:
+        return default
+
+
+def write_str(path, val):
+    try:
+        with open(path, "w") as f:
+            f.write(str(val))
+        return True
+    except Exception:
+        return False
+
+
+def load_dt_tables():
+    """Load factory (temp_c, [(dod_01mah, ocv_01mv, r_0001ohm), ...]) tables."""
+    tables = []
+    for idx in range(6):
+        tp = os.path.join(DT_GAUGE, f"temperature-t{idx}")
+        pp = os.path.join(DT_GAUGE, f"battery0-profile-t{idx}")
+        if not (os.path.exists(tp) and os.path.exists(pp)):
+            continue
+        try:
+            temp_c = struct.unpack(">i", open(tp, "rb").read()[:4])[0]
+            raw = open(pp, "rb").read()
+            vals = struct.unpack(">" + "i" * (len(raw) // 4), raw)
+            rows = []
+            for i in range(0, len(vals) - 3, 4):
+                rows.append((vals[i], vals[i + 1], vals[i + 2]))
+            if len(rows) >= 10 and rows[-1][0] > 0:
+                tables.append((temp_c, rows))
+        except Exception:
+            continue
+    if not tables:
+        # Fallback Q10 25C 6051mAh curve
+        tables.append((
+            25,
+            [
+                (0, 43942, 1328),
+                (6000, 42646, 992),
+                (12500, 41396, 987),
+                (18500, 40339, 950),
+                (24500, 39400, 945),
+                (31000, 38535, 920),
+                (37000, 38039, 905),
+                (43006, 37695, 920),
+                (49510, 37292, 915),
+                (55010, 36808, 898),
+                (60510, 34000, 2062),
+            ],
+        ))
+    tables.sort(key=lambda x: x[0], reverse=True)
+    return tables
+
+
+def lookup_table(rows, ocv_mv):
+    """Return (soc_pct, r_ohm, qmax_mah) for a given OCV in mV."""
+    qmax_01 = float(rows[-1][0])
+    v_01 = ocv_mv * 10.0
+    if v_01 >= rows[0][1]:
+        return 100.0, rows[0][2] / 10000.0, qmax_01 / 10.0
+    if v_01 <= rows[-1][1]:
+        return 0.0, rows[-1][2] / 10000.0, qmax_01 / 10.0
+    for i in range(len(rows) - 1):
+        d0, v0, r0 = rows[i]
+        d1, v1, r1 = rows[i + 1]
+        if v0 >= v_01 >= v1:
+            span = float(v0 - v1) if v0 > v1 else 1.0
+            frac = (v0 - v_01) / span
+            dod = d0 + frac * (d1 - d0)
+            r = (r0 + frac * (r1 - r0)) / 10000.0
+            soc = 100.0 * (1.0 - dod / qmax_01)
+            return max(0.0, min(100.0, soc)), r, qmax_01 / 10.0
+    return 50.0, 0.10, qmax_01 / 10.0
+
+
+def estimate_ocv_soc(tables, vbat_mv, curr_ma, temp_c):
+    """Temperature-interpolated, IR-compensated OCV -> (soc_pct, qmax_mah, v_ocv_mv)."""
+    # Pick closest temperature table (or interpolate between two adjacent tables)
+    if temp_c >= tables[0][0]:
+        t_pair = [(tables[0][1], 1.0)]
+    elif temp_c <= tables[-1][0]:
+        t_pair = [(tables[-1][1], 1.0)]
+    else:
+        t_pair = [(tables[0][1], 1.0)]
+        for i in range(len(tables) - 1):
+            t_hi, r_hi = tables[i]
+            t_lo, r_lo = tables[i + 1]
+            if t_hi >= temp_c >= t_lo:
+                w = (temp_c - t_lo) / float(max(1, t_hi - t_lo))
+                t_pair = [(r_hi, w), (r_lo, 1.0 - w)]
+                break
+
+    # 2-pass IR drop compensation: V_ocv = V_bat - I * R
+    # (curr_ma < 0 when discharging, so subtracting a negative raises V_ocv)
+    r_est = 0.095
+    soc_out = 50.0
+    qmax_out = 6051.0
+    v_ocv = float(vbat_mv)
+    for _ in range(2):
+        # Clamp IR compensation to +/- 250 mV so transient spikes cannot skew SOC
+        ir_mv = max(-250.0, min(250.0, curr_ma * r_est))
+        v_ocv = float(vbat_mv) - ir_mv
+        soc_acc = 0.0
+        r_acc = 0.0
+        q_acc = 0.0
+        for rows, w in t_pair:
+            s, r, q = lookup_table(rows, v_ocv)
+            soc_acc += s * w
+            r_acc += r * w
+            q_acc += q * w
+        soc_out, r_est, qmax_out = soc_acc, r_acc, q_acc
+    return soc_out, qmax_out, v_ocv
+
+
+def main():
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    # Wait briefly for power_supply nodes to appear
+    for _ in range(30):
+        if os.path.exists(os.path.join(PSY_BAT, "uisoc")) and os.path.exists(
+            os.path.join(PSY_GAUGE, "bat_vol_get")
+        ):
+            break
+        time.sleep(0.5)
+
+    if not os.path.exists(os.path.join(PSY_BAT, "uisoc")):
+        sys.stderr.write("ktr2-battery-daemon: mt6375 battery sysfs not present\n")
+        return 1
+
+    tables = load_dt_tables()
+
+    vbat = read_int(os.path.join(PSY_GAUGE, "bat_vol_get"), 3900)
+    curr_01 = read_int(os.path.join(PSY_GAUGE, "average_current_get"))
+    if curr_01 is None:
+        curr_01 = read_int(os.path.join(PSY_GAUGE, "battery_current_get"), 0)
+    temp_01 = read_int(os.path.join(PSY_BAT, "temp"), 250)
+    rtc_soc = read_int(os.path.join(PSY_GAUGE, "rtc_ui_soc"), -1)
+    coulomb_prev = read_int(os.path.join(PSY_GAUGE, "coulomb_get"), 0)
+
+    soc_ocv, qmax_mah, v_ocv = estimate_ocv_soc(
+        tables, vbat, curr_01 / 10.0, temp_01 / 10.0
+    )
+
+    if rtc_soc is not None and 1 <= rtc_soc <= 100 and abs(rtc_soc - soc_ocv) <= 12.0:
+        soc = float(rtc_soc)
+    else:
+        soc = soc_ocv
+
+    last_rtc_written = -1
+    write_str(os.path.join(PSY_BAT, "init_done"), 1)
+
+    while RUNNING:
+        vbat = read_int(os.path.join(PSY_GAUGE, "bat_vol_get"), vbat)
+        curr_inst = read_int(os.path.join(PSY_GAUGE, "battery_current_get"), 0)
+        curr_avg = read_int(os.path.join(PSY_GAUGE, "average_current_get"), curr_inst)
+        curr_ma = curr_avg / 10.0
+        temp_c = read_int(os.path.join(PSY_BAT, "temp"), 250) / 10.0
+        coulomb_now = read_int(os.path.join(PSY_GAUGE, "coulomb_get"), coulomb_prev)
+        chg_status = read_str(os.path.join(PSY_CHG, "status"), "")
+        chg_online = read_int(os.path.join(PSY_CHG, "online"), 0)
+
+        soc_ocv, qmax_mah, v_ocv = estimate_ocv_soc(tables, vbat, curr_ma, temp_c)
+
+        # Track hardware coulomb counter delta (0.1 mAh units)
+        if coulomb_now is not None and coulomb_prev is not None:
+            dc_mah = (coulomb_now - coulomb_prev) / 10.0
+            # Guard against counter reset jumps
+            if abs(dc_mah) < 200.0 and qmax_mah > 500.0:
+                soc += (dc_mah / qmax_mah) * 100.0
+        coulomb_prev = coulomb_now
+
+        # Gently anchor toward IR-compensated OCV to eliminate long-term drift
+        alpha = 0.08 if abs(curr_ma) < 250.0 else 0.025
+        soc += alpha * (soc_ocv - soc)
+
+        if chg_status == "Full" and vbat >= 4320:
+            soc = min(100.0, soc + 0.5)
+
+        if vbat < 3420 and curr_ma <= 0:
+            soc = max(0.0, min(100.0, soc))
+        else:
+            soc = max(1.0, min(100.0, soc))
+
+        uisoc_val = int(round(soc * 100.0))
+        write_str(os.path.join(PSY_BAT, "uisoc"), uisoc_val)
+        if read_int(os.path.join(PSY_BAT, "init_done"), 0) != 1:
+            write_str(os.path.join(PSY_BAT, "init_done"), 1)
+
+        soc_int = int(round(soc))
+        if soc_int != last_rtc_written and 1 <= soc_int <= 100:
+            if write_str(os.path.join(PSY_GAUGE, "rtc_ui_soc"), soc_int):
+                last_rtc_written = soc_int
+
+        try:
+            with open(STATUS_FILE, "w") as sf:
+                sf.write(
+                    f"soc={soc_int} uisoc={uisoc_val} vbat_mv={vbat} vocv_mv={v_ocv:.0f} "
+                    f"curr_ma={curr_ma:.1f} temp_c={temp_c:.1f} chg_online={chg_online} "
+                    f"chg_status={chg_status}\n"
+                )
+        except Exception:
+            pass
+
+        for _ in range(5):
+            if not RUNNING:
+                break
+            time.sleep(1.0)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

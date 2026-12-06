@@ -1,0 +1,4 @@
+#!/bin/busybox sh
+# Q10 is a pure handheld Steam console without a desktop environment.
+# Cleanly ignore legacy steamos-session-select calls so Steam stays in GamepadUI.
+exit 0

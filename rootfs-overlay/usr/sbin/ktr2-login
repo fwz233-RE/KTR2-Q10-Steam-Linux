@@ -1,0 +1,35 @@
+#!/bin/busybox sh
+# Called only by the local getty. Never pass getty/user arguments to login.
+# BusyBox login reads /etc/shadow directly; no PAM, systemd or package service.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+BB=/bin/busybox
+[ -f /run/ktr2-rootfs-ready ] || exit 1
+mode="$($BB cat /etc/ktr2-local-login)" || exit 1
+[ "$($BB stat -c '%u:%g:%a' /etc/ktr2-local-login)" = 0:0:600 ] || exit 1
+case "$mode" in
+    root)
+        # Explicit root-console profile: physical USB console only, password required.
+        $BB awk -F: '$1 == "root" {r++; if ($2 !~ /^\$6\$/) bad=1}
+            $1 == "ktr2" {if ($2 !~ /^[!*]/) bad=1}
+            END {exit !(r == 1 && !bad)}' /etc/shadow || exit 1
+        $BB awk -F: '$1 == "root" {r++; if ($2 != "x" || $3 != 0 || $4 != 0 || $6 != "/root" || $7 != "/bin/bash") bad=1}
+            END {exit !(r == 1 && !bad)}' /etc/passwd || exit 1
+        user=root
+        ;;
+    ktr2)
+        # Explicit non-root profile: root remains locked and ktr2 owns the console.
+        $BB awk -F: '$1 == "root" {r++; if ($2 !~ /^[!*]/) bad=1}
+            $1 == "ktr2" {u++; if ($2 !~ /^\$6\$/) bad=1}
+            END {exit !(r == 1 && u == 1 && !bad)}' /etc/shadow || exit 1
+        $BB awk -F: '$1 == "ktr2" {u++; if ($2 != "x" || $3 != 1000 || $4 != 1000 ||
+            $6 != "/run/home/ktr2" || $7 != "/bin/bash") bad=1}
+            END {exit !(u == 1 && !bad)}' /etc/passwd || exit 1
+        user=ktr2
+        ;;
+    *)
+        exit 1
+        ;;
+esac
+[ "${1:-}" != --check ] || exit 0
+# Ignore all supplied arguments, including any -f (pre-authenticated login).
+exec $BB login "$user"

@@ -1,0 +1,3 @@
+# No passwordless console, automatic network login, or automatic reboot.
+::sysinit:/etc/init.d/ktr2-rcS
+::respawn:/usr/sbin/ktr2-console

@@ -1,0 +1,4754 @@
+diff --git a/layer/VkLayer_FROG_gamescope_wsi.cpp b/layer/VkLayer_FROG_gamescope_wsi.cpp
+index 5c208b7..5a226fb 100644
+--- a/layer/VkLayer_FROG_gamescope_wsi.cpp
++++ b/layer/VkLayer_FROG_gamescope_wsi.cpp
+@@ -3,6 +3,7 @@
+ #define VK_USE_PLATFORM_XLIB_KHR
+ #include "vkroots.h"
+ #include "xcb_helpers.hpp"
++#include "surface_format_utils.hpp"
+ #include "vulkan_operators.hpp"
+ #include "present_timing.hpp"
+ #include "gamescope-swapchain-client-protocol.h"
+@@ -23,6 +24,8 @@
+ #include <algorithm>
+ #include <functional>
+ #include <unordered_map>
++#include <map>
++#include <mutex>
+ #include <optional>
+ 
+ #include <poll.h>
+@@ -702,6 +705,32 @@ namespace GamescopeWSILayer {
+   };
+   static vkroots::ObjectMap<VkSurfaceKHR, GamescopeSurfaceData> gamescopeSurfaces;
+ 
++  // VK_KHR_display surfaces (DRM lease clients) and their swapchains are
++  // legitimately non-Gamescope; both pass through without the hook warning.
++  // Keys carry the parent handle because non-dispatchable handle values are
++  // not unique across instances/devices; counted to tolerate aliases.
++  template <typename Parent, typename T>
++  struct DisplayHandleMap {
++    std::mutex mutex;
++    std::map<std::pair<Parent, T>, uint32_t> map;
++    void insert(Parent parent, T handle) {
++      std::lock_guard lock(mutex);
++      map[std::pair(parent, handle)]++;
++    }
++    void remove(Parent parent, T handle) {
++      std::lock_guard lock(mutex);
++      auto iter = map.find(std::pair(parent, handle));
++      if (iter != map.end() && --iter->second == 0)
++        map.erase(iter);
++    }
++    bool contains(Parent parent, T handle) {
++      std::lock_guard lock(mutex);
++      return map.find(std::pair(parent, handle)) != map.end();
++    }
++  };
++  static DisplayHandleMap<VkInstance, VkSurfaceKHR> s_displaySurfaces;
++  static DisplayHandleMap<VkDevice, VkSwapchainKHR> s_displaySwapchains;
++
+   struct GamescopeSwapchainData {
+     gamescope_swapchain *object;
+     wl_display* display;
+@@ -1046,6 +1075,18 @@ namespace GamescopeWSILayer {
+       return GetPhysicalDeviceGamescopePresentationSupport(pDispatch, gamescopeInstance, physicalDevice, queueFamilyIndex);
+     }
+ 
++    static VkResult CreateDisplayPlaneSurfaceKHR(
++      const vkroots::VkInstanceDispatch&   pDispatch,
++            VkInstance                     instance,
++      const VkDisplaySurfaceCreateInfoKHR* pCreateInfo,
++      const VkAllocationCallbacks*         pAllocator,
++            VkSurfaceKHR*                  pSurface) {
++      VkResult res = pDispatch.CreateDisplayPlaneSurfaceKHR(instance, pCreateInfo, pAllocator, pSurface);
++      if (res == VK_SUCCESS)
++        s_displaySurfaces.insert(instance, *pSurface);
++      return res;
++    }
++
+     static VkResult CreateXcbSurfaceKHR(
+       const vkroots::VkInstanceDispatch & pDispatch,
+             VkInstance                   instance,
+@@ -1114,9 +1155,9 @@ namespace GamescopeWSILayer {
+     }
+ 
+     static constexpr std::array<VkSurfaceFormat2KHR, 3> s_ExtraHDRSurfaceFormat2s = {{
+-      { .surfaceFormat = { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT, } },
+-      { .surfaceFormat = { VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT, } },
+-      { .surfaceFormat = { VK_FORMAT_R16G16B16A16_SFLOAT,      VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT, } },
++      { .sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR, .surfaceFormat = { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT, } },
++      { .sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR, .surfaceFormat = { VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT, } },
++      { .sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR, .surfaceFormat = { VK_FORMAT_R16G16B16A16_SFLOAT,      VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT, } },
+     }};
+ 
+     static constexpr auto s_ExtraHDRSurfaceFormats = []() {
+@@ -1145,9 +1186,22 @@ namespace GamescopeWSILayer {
+           !(canBypass || gamescopeSurface->canBypassXWayland(true)))
+         return pDispatch.GetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, selectedSurface, pSurfaceFormatCount, pSurfaceFormats);
+ 
+-      return vkroots::append(
++      std::vector<VkSurfaceFormatKHR> underlyingSurfaceFormats;
++      VkResult result = SurfaceFormatUtils::enumerate(
+         std::bind_front(&vkroots::VkPhysicalDeviceDispatch::GetPhysicalDeviceSurfaceFormatsKHR, &pDispatch),
++        underlyingSurfaceFormats,
++        physicalDevice,
++        selectedSurface);
++      if (result != VK_SUCCESS)
++        return result;
++
++      const auto extraHDRSurfaceFormats = SurfaceFormatUtils::filterByUnderlyingVkFormat(
+         s_ExtraHDRSurfaceFormats,
++        underlyingSurfaceFormats);
++
++      return SurfaceFormatUtils::append(
++        std::bind_front(&vkroots::VkPhysicalDeviceDispatch::GetPhysicalDeviceSurfaceFormatsKHR, &pDispatch),
++        extraHDRSurfaceFormats,
+         pSurfaceFormatCount,
+         pSurfaceFormats,
+         physicalDevice,
+@@ -1174,9 +1228,22 @@ namespace GamescopeWSILayer {
+           !(canBypass || gamescopeSurface->canBypassXWayland(true)))
+         return pDispatch.GetPhysicalDeviceSurfaceFormats2KHR(physicalDevice, &surfaceInfo, pSurfaceFormatCount, pSurfaceFormats);
+ 
+-      return vkroots::append(
++      std::vector<VkSurfaceFormat2KHR> underlyingSurfaceFormats;
++      VkResult result = SurfaceFormatUtils::enumerate(
+         std::bind_front(&vkroots::VkPhysicalDeviceDispatch::GetPhysicalDeviceSurfaceFormats2KHR, &pDispatch),
++        underlyingSurfaceFormats,
++        physicalDevice,
++        &surfaceInfo);
++      if (result != VK_SUCCESS)
++        return result;
++
++      const auto extraHDRSurfaceFormats = SurfaceFormatUtils::filterByUnderlyingVkFormat(
+         s_ExtraHDRSurfaceFormat2s,
++        underlyingSurfaceFormats);
++
++      return SurfaceFormatUtils::append(
++        std::bind_front(&vkroots::VkPhysicalDeviceDispatch::GetPhysicalDeviceSurfaceFormats2KHR, &pDispatch),
++        extraHDRSurfaceFormats,
+         pSurfaceFormatCount,
+         pSurfaceFormats,
+         physicalDevice,
+@@ -1307,6 +1374,12 @@ namespace GamescopeWSILayer {
+             VkInstance                   instance,
+             VkSurfaceKHR                 surface,
+       const VkAllocationCallbacks*       pAllocator) {
++      if (s_displaySurfaces.contains(instance, surface)) {
++        s_displaySurfaces.remove(instance, surface);
++        pDispatch.DestroySurfaceKHR(instance, surface, pAllocator);
++        return;
++      }
++
+       std::optional<GamescopeSurfaceData> state;
+       if (auto *entry = gamescopeSurfaces.find(surface)) {
+         state.emplace(std::move(*entry));
+@@ -1505,6 +1578,12 @@ namespace GamescopeWSILayer {
+             VkDevice                   device,
+             VkSwapchainKHR             swapchain,
+       const VkAllocationCallbacks*     pAllocator) {
++      if (s_displaySwapchains.contains(device, swapchain)) {
++        s_displaySwapchains.remove(device, swapchain);
++        pDispatch.DestroySwapchainKHR(device, swapchain, pAllocator);
++        return;
++      }
++
+       if (auto state = gamescopeSwapchains.find(swapchain)) {
+         gamescope_swapchain_destroy(state->object);
+         wl_event_queue_destroy(state->eventQueue);
+@@ -1521,6 +1600,14 @@ namespace GamescopeWSILayer {
+       const VkSwapchainCreateInfoKHR*  pCreateInfo,
+       const VkAllocationCallbacks*     pAllocator,
+             VkSwapchainKHR*            pSwapchain) {
++      if (s_displaySurfaces.contains(pDispatch.pPhysicalDeviceDispatch->pInstanceDispatch->Instance,
++                                     pCreateInfo->surface)) {
++        VkResult res = pDispatch.CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
++        if (res == VK_SUCCESS)
++          s_displaySwapchains.insert(device, *pSwapchain);
++        return res;
++      }
++
+       auto gamescopeSurface = gamescopeSurfaces.find(pCreateInfo->surface);
+ 
+       if (!gamescopeSurface) {
+@@ -1916,8 +2003,11 @@ namespace GamescopeWSILayer {
+         }
+       }
+       if (!anyLayer) {
++        bool allDisplay = true;
++        for (uint32_t i = 0; i < presentInfo.swapchainCount; i++)
++          allDisplay &= s_displaySwapchains.contains(pDispatch.pDeviceDispatch->Device, presentInfo.pSwapchains[i]);
+         static bool s_warned = false;
+-        if (!s_warned) {
++        if (!s_warned && !allDisplay) {
+           int messageId = -1;
+           messagey::ShowSimple(
+             "QueuePresentKHR: Attempting to present to a non-hooked swapchain.\nHooking has failed somewhere!\nYou may have a bad Vulkan layer interfering.\nPress OK to try to power through this error, or Cancel to stop.",
+diff --git a/protocol/meson.build b/protocol/meson.build
+index c9289f8..5480b51 100644
+--- a/protocol/meson.build
++++ b/protocol/meson.build
+@@ -5,7 +5,7 @@ wayland_scanner_path = wayland_scanner_dep.get_variable(pkgconfig: 'wayland_scan
+ wayland_scanner = find_program(wayland_scanner_path, native: true)
+ 
+ wayland_protos = dependency('wayland-protocols',
+-	version: '>=1.17',
++	version: '>=1.22',
+ 	fallback: 'wayland-protocols',
+ 	default_options: ['tests=false'],
+ )
+@@ -23,6 +23,7 @@ protocols = [
+ 	wl_protocol_dir / 'unstable/primary-selection/primary-selection-unstable-v1.xml',
+ 	wl_protocol_dir / 'staging/fractional-scale/fractional-scale-v1.xml',
+ 	wl_protocol_dir / 'staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml',
++	wl_protocol_dir / 'staging/drm-lease/drm-lease-v1.xml',
+ 
+ 	'color-management-v1.xml',
+ 
+diff --git a/src/Backends/DRMBackend.cpp b/src/Backends/DRMBackend.cpp
+index a7bdbb8..8ead53d 100644
+--- a/src/Backends/DRMBackend.cpp
++++ b/src/Backends/DRMBackend.cpp
+@@ -12,6 +12,7 @@
+ #include <sys/socket.h>
+ #include <sys/un.h>
+ 
++#include <array>
+ #include <atomic>
+ #include <cassert>
+ #include <cinttypes>
+@@ -25,6 +26,8 @@
+ #include <span>
+ #include <string>
+ #include <thread>
++#include <chrono>
++#include <condition_variable>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <utility>
+@@ -32,6 +35,7 @@
+ 
+ #include "backend.h"
+ #include "color_helpers.h"
++#include "DRMComposition.h"
+ #include "Utils/Defer.h"
+ #include "Utils/Parsers.h"
+ #include "Utils/String.h"
+@@ -72,6 +76,8 @@ gamescope::ConVar<bool> cv_drm_debug_disable_regamma_tf( "drm_debug_disable_rega
+ gamescope::ConVar<bool> cv_drm_debug_disable_output_tf( "drm_debug_disable_output_tf", false, "Force default (identity) output TF, affects other logic. Not a property directly." );
+ gamescope::ConVar<bool> cv_drm_debug_disable_blend_tf( "drm_debug_disable_blend_tf", false, "Blending chicken bit. (Forces BLEND_TF to DEFAULT, does not affect other logic)" );
+ gamescope::ConVar<bool> cv_drm_debug_disable_ctm( "drm_debug_disable_ctm", false, "CTM chicken bit. (Forces CTM off, does not affect other logic)" );
++gamescope::ConVar<bool> cv_drm_plane_luts( "drm_plane_luts", true, "Apply color management through per-plane IGC and 3D LUT colorops on msm, so HDR and mixed-encoding frames scan out directly. Read at startup." );
++gamescope::ConVar<bool> cv_drm_output_luts( "drm_output_luts", true, "Apply SDR color management through the CRTC degamma and 3D LUT when planes lack color management. Off keeps it in the composite shader." );
+ gamescope::ConVar<bool> cv_drm_debug_disable_color_encoding( "drm_debug_disable_color_encoding", false, "YUV Color Encoding chicken bit. (Forces COLOR_ENCODING to DEFAULT, does not affect other logic)" );
+ gamescope::ConVar<bool> cv_drm_debug_disable_color_range( "drm_debug_disable_color_range", false, "YUV Color Range chicken bit. (Forces COLOR_RANGE to DEFAULT, does not affect other logic)" );
+ gamescope::ConVar<bool> cv_drm_debug_disable_explicit_sync( "drm_debug_disable_explicit_sync", false, "Force disable explicit sync on the DRM backend." );
+@@ -106,6 +112,7 @@ namespace gamescope
+ 
+ struct drm_t {
+ 	bool bUseLiftoff;
++	bool bPlaneLuts = false;
+ 
+ 	int fd = -1;
+ 
+@@ -137,6 +144,11 @@ struct drm_t {
+ 	struct drm_state_t {
+ 		std::shared_ptr<gamescope::BackendBlob> mode_id;
+ 		uint32_t color_mgmt_serial;
++		// msm output LUTs, rebuilt with color_mgmt_serial
++		std::shared_ptr<gamescope::BackendBlob> output_degamma;
++		std::shared_ptr<gamescope::BackendBlob> output_lut3d;
++		bool output_luts_applied = false;
++		// AMD plane property blobs, or colorop DATA blobs when bPlaneLuts
+ 		std::shared_ptr<gamescope::BackendBlob> lut3d_id[ EOTF_Count ];
+ 		std::shared_ptr<gamescope::BackendBlob> shaperlut_id[ EOTF_Count ];
+ 		amdgpu_transfer_function output_tf = AMDGPU_TRANSFER_FUNCTION_DEFAULT;
+@@ -171,6 +183,9 @@ struct drm_t {
+ 	std::unordered_set< uint32_t > leasedPlaneIds;
+ 	uint32_t uLeaseId = 0;
+ 	int nLeaseFd = -1;
++	uint32_t uLeasedConnectorId = 0;
++	std::string sLeasedConnectorName;
++	std::array< std::pair< uint32_t, uint32_t >, 5 > leaseBlankProperties = {};
+ 	int nLeaseSocketFd = -1;
+ 	std::atomic<bool> bLeaseThreadRunning = { false };
+ 	std::string sLeaseSocketPath;
+@@ -189,6 +204,10 @@ struct drm_t g_DRM = {};
+ // thread still using the DRM fd while we clean up.
+ static std::thread g_page_flip_handler_thread;
+ static std::atomic<bool> g_page_flip_handler_thread_should_exit{false};
++static std::atomic<bool> g_page_flip_handler_thread_parked{false};
++static const void *g_pPresentCtxs[3] = {};
++// Serializes Present() against suspension of a lease-client companion.
++static std::mutex g_leasePresentMutex;
+ 
+ static int g_page_flip_pipe_fds[2] = { -1, -1 };
+ 
+@@ -298,6 +317,13 @@ namespace gamescope
+ 		uint64_t m_ulInitialValue = 0ul;
+ 	};
+ 
++	class CDRMColorop final : public CDRMAtomicTypedObject<DRM_MODE_OBJECT_COLOROP>
++	{
++	public:
++		using CDRMAtomicTypedObject::CDRMAtomicTypedObject;
++		using CDRMAtomicTypedObject::GetRawProperties;
++	};
++
+ 	class CDRMPlane final : public CDRMAtomicTypedObject<DRM_MODE_OBJECT_PLANE>
+ 	{
+ 	public:
+@@ -341,13 +367,26 @@ namespace gamescope
+ 			std::optional<CDRMAtomicProperty> AMD_PLANE_LUT3D;
+ 			std::optional<CDRMAtomicProperty> AMD_PLANE_BLEND_TF;
+ 			std::optional<CDRMAtomicProperty> AMD_PLANE_BLEND_LUT;
++			std::optional<CDRMAtomicProperty> COLOR_PIPELINE;
++			// Owned by the pipeline's colorops, not the plane
++			std::optional<CDRMAtomicProperty> IGC_DATA;
++			std::optional<CDRMAtomicProperty> IGC_BYPASS;
++			std::optional<CDRMAtomicProperty> LUT3D_DATA;
++			std::optional<CDRMAtomicProperty> LUT3D_BYPASS;
+ 			std::optional<CDRMAtomicProperty> DUMMY_END;
+ 		};
+ 		      PlaneProperties &GetProperties()       { return m_Props; }
+ 		const PlaneProperties &GetProperties() const { return m_Props; }
++
++		uint64_t GetLutPipeline() const { return m_ulLutPipeline; }
+ 	private:
++		void FindLutPipeline();
++
+ 		CAutoDeletePtr<drmModePlane> m_pPlane;
+ 		PlaneProperties m_Props;
++		std::unique_ptr<CDRMColorop> m_pIgc;
++		std::unique_ptr<CDRMColorop> m_pLut3D;
++		uint64_t m_ulLutPipeline = 0;
+ 	};
+ 
+ 	class CDRMCRTC final : public CDRMAtomicTypedObject<DRM_MODE_OBJECT_CRTC>
+@@ -369,6 +408,7 @@ namespace gamescope
+ 			std::optional<CDRMAtomicProperty> GAMMA_LUT;
+ 			std::optional<CDRMAtomicProperty> DEGAMMA_LUT;
+ 			std::optional<CDRMAtomicProperty> CTM;
++			std::optional<CDRMAtomicProperty> DPU_3D_LUT;
+ 			std::optional<CDRMAtomicProperty> VRR_ENABLED;
+ 			std::optional<CDRMAtomicProperty> OUT_FENCE_PTR;
+ 			std::optional<CDRMAtomicProperty> AMD_CRTC_REGAMMA_TF;
+@@ -417,6 +457,7 @@ namespace gamescope
+ 		const displaycolorimetry_t& GetDisplayColorimetry() const { return m_Mutable.DisplayColorimetry; }
+ 
+ 		std::span<const uint8_t> GetRawEDID() const override { return std::span<const uint8_t>{ m_Mutable.EdidData.begin(), m_Mutable.EdidData.end() }; }
++		bool HasPhysicalEdid() const { return m_Mutable.bHasPhysicalEdid; }
+ 		bool HandleEdidChange()
+ 		{
+ 			bool bChanged = m_Mutable.bEdidChanged;
+@@ -549,7 +590,8 @@ namespace gamescope
+ 			const char *pszMake = ""; // Not owned, no free. This is a pointer to pnp db or szMakePNP.
+ 			DRMModeGenerator fnDynamicModeGenerator;
+ 			std::vector<uint32_t> ValidDynamicRefreshRates{};
+-			std::vector<uint8_t> EdidData; // Raw, unmodified.
++			std::vector<uint8_t> EdidData; // Physical or synthetic; never committed to KMS.
++			bool bHasPhysicalEdid = false;
+ 			std::vector<BackendMode> BackendModes;
+ 			
+ 			displaycolorimetry_t DisplayColorimetry = displaycolorimetry_709;
+@@ -871,6 +913,10 @@ extern void mangoapp_output_update( uint64_t vblanktime );
+ extern std::atomic<uint32_t> g_uScanoutRefreshmHz;
+ static void page_flip_handler(int fd, unsigned int frame, unsigned int sec, unsigned int usec, unsigned int crtc_id, void *data)
+ {
++	// A lease fd is shared with the other holders, whose events carry
++	// their own user data.
++	if ( data != g_pPresentCtxs[0] && data != g_pPresentCtxs[1] && data != g_pPresentCtxs[2] )
++		return;
+ 	DRMPresentCtx *pCtx = reinterpret_cast<DRMPresentCtx *>( data );
+ 
+ 	// Make this const when we move into CDRMBackend.
+@@ -947,7 +993,11 @@ void flip_handler_thread_run(void)
+ 
+ 	while ( !g_page_flip_handler_thread_should_exit.load( std::memory_order_acquire ) )
+ 	{
+-		int ret = poll( fds, nfds, -1 );
++		// A suspended companion leaves the shared event queue to the holder,
++		// once its own last flip has been drained.
++		const bool bSuspended = drm_lease_client_suspended() && g_DRM.uPendingFlipCount.load() == 0;
++		g_page_flip_handler_thread_parked.store( bSuspended, std::memory_order_release );
++		int ret = bSuspended ? poll( &fds[1], 1, 100 ) : poll( fds, nfds, g_sDrmLeaseClientSocket ? 100 : -1 );
+ 		if ( ret < 0 ) {
+ 			if ( errno == EINTR )
+ 				continue;
+@@ -960,7 +1010,7 @@ void flip_handler_thread_run(void)
+ 			break;
+ 		}
+ 
+-		if ( (fds[0].revents & POLLIN) ) {
++		if ( !bSuspended && (fds[0].revents & POLLIN) ) {
+ 			drmEventContext evctx = {
+ 				.version = 3,
+ 				.page_flip_handler2 = page_flip_handler,
+@@ -1089,6 +1139,11 @@ static bool get_resources(struct drm_t *drm)
+ 		}
+ 	}
+ 
++	drm->bPlaneLuts = std::any_of( drm->planes.begin(), drm->planes.end(),
++		[]( const std::unique_ptr<gamescope::CDRMPlane> &pPlane ) { return pPlane->GetLutPipeline() != 0; } );
++	if ( drm->bPlaneLuts )
++		drm_log.infof( "Using plane IGC + 3D LUT color pipelines" );
++
+ 	return refresh_state( drm );
+ }
+ 
+@@ -1614,104 +1669,271 @@ gamescope_liftoff_log_handler(enum liftoff_log_priority liftoff_priority, const
+ 	liftoff_log_scope.vlogf(priority, fmt, args);
+ }
+ 
+-static void lease_socket_thread_run( struct drm_t *drm )
++static std::mutex g_leaseClientMutex;
++static std::condition_variable g_leaseClientCv;
++static int g_nLeaseClientFd = -1;
++static bool g_bLeaseClientWantsTouch = false;
++static bool g_bLeaseClientYields = false;
++static bool g_bLeaseClientSuspendPending = false;
++static bool g_bLeaseClientSuspended = false;
++static uint64_t g_uLeaseClientGeneration = 0;
++// Keep the companion locked until the first GAMESCOPE_COMPANION_LOCKED value arrives.
++static bool g_bLeaseCompanionLocked = getenv( "GAMESCOPE_COMPANION_WAIT_FOR_LOCK" ) && !strcmp( getenv( "GAMESCOPE_COMPANION_WAIT_FOR_LOCK" ), "1" );
++static bool g_bLeaseCompanionAsleep = false;
++
++extern gamescope::ConVar<bool> cv_drm_sleep_screens[];
++
++static bool lease_send_fd( int nClientFd, int nLeaseFd )
+ {
+-	pthread_setname_np( pthread_self(), "gs-lease-sock" );
++	union {
++		char buf[ CMSG_SPACE( sizeof(int) ) ];
++		struct cmsghdr align;
++	} control = {};
++	char data = 'L';
++	struct iovec iov = { .iov_base = &data, .iov_len = 1 };
++	struct msghdr msg = {
++		.msg_iov = &iov,
++		.msg_iovlen = 1,
++		.msg_control = control.buf,
++		.msg_controllen = sizeof( control.buf ),
++	};
++	struct cmsghdr *cmsg = CMSG_FIRSTHDR( &msg );
++	cmsg->cmsg_level = SOL_SOCKET;
++	cmsg->cmsg_type = SCM_RIGHTS;
++	cmsg->cmsg_len = CMSG_LEN( sizeof(int) );
++	memcpy( CMSG_DATA( cmsg ), &nLeaseFd, sizeof(int) );
+ 
+-	// Keep client fds open for the lifetime of the companion process so we
+-	// can detect when it exits (POLLHUP on the socket). This drives the
+-	// g_nActiveLeaseClients counter, which gates whether wlserver drops
+-	// touch events for the --ignore-touch-device device (Game Mode) or
+-	// forwards them (Desktop Mode, companion not running).
+-	std::vector<int> clientFds;
++	return sendmsg( nClientFd, &msg, MSG_NOSIGNAL ) == 1;
++}
+ 
+-	while ( drm->bLeaseThreadRunning.load() )
++static void lease_disconnect_client( int &nClientFd )
++{
++	if ( nClientFd < 0 )
++		return;
++
++	{
++		std::lock_guard lock( g_leaseClientMutex );
++		g_nLeaseClientFd = -1;
++		g_bLeaseClientWantsTouch = false;
++		g_bLeaseClientYields = false;
++		g_bLeaseClientSuspendPending = false;
++		g_bLeaseClientSuspended = false;
++		g_bLeaseCompanionAsleep = false;
++		g_uLeaseClientGeneration++;
++	}
++	g_leaseClientCv.notify_all();
++	close( nClientFd );
++	nClientFd = -1;
+ 	{
+-		std::vector<struct pollfd> pfds;
+-		pfds.reserve( clientFds.size() + 1 );
++		std::scoped_lock grantLock( g_LeaseGrantMutex );
++		if ( g_nActiveLeaseClients.fetch_sub( 1 ) == 1 )
++			drm_lease_blank();
++	}
++	drm_log.infof( "lease-connector: companion app disconnected" );
++}
+ 
+-		struct pollfd listenPfd = {};
+-		listenPfd.fd = drm->nLeaseSocketFd;
+-		listenPfd.events = POLLIN;
+-		pfds.push_back( listenPfd );
++void drm_lease_send_touch( DrmLeaseEventType type, double x, double y, int touchId, uint32_t time )
++{
++	static_assert( sizeof( DrmLeaseEvent ) == 20 );
++	std::lock_guard lock( g_leaseClientMutex );
++	if ( !g_bLeaseClientWantsTouch || g_bLeaseClientSuspended || g_bLeaseCompanionLocked )
++		return;
+ 
+-		for ( int cfd : clientFds )
+-		{
+-			struct pollfd cp = {};
+-			cp.fd = cfd;
+-			cp.events = 0; // we only care about hangup/error
+-			pfds.push_back( cp );
+-		}
++	DrmLeaseEvent event = {
++		.type = type,
++		.touchId = touchId,
++		.time = time,
++		.x = static_cast<float>( x ),
++		.y = static_cast<float>( y ),
++	};
++	if ( send( g_nLeaseClientFd, &event, sizeof( event ), MSG_DONTWAIT | MSG_NOSIGNAL ) != sizeof( event ) )
++	{
++		g_bLeaseClientWantsTouch = false;
++		g_bLeaseClientYields = false;
++	}
++}
+ 
+-		int ret = poll( pfds.data(), pfds.size(), 1000 );
++// Caller holds g_leaseClientMutex.
++static bool lease_send_control( DrmLeaseEventType type )
++{
++	DrmLeaseEvent event = { .type = type };
++	if ( send( g_nLeaseClientFd, &event, sizeof( event ), MSG_DONTWAIT | MSG_NOSIGNAL ) == sizeof( event ) )
++		return true;
++	// The socket is unusable but the lease fd may still be driven; stop
++	// talking to it and let the peer's disconnect end its tenure.
++	g_bLeaseClientWantsTouch = false;
++	g_bLeaseClientYields = false;
++	return false;
++}
++
++bool drm_lease_companion_active()
++{
++	std::lock_guard lock( g_leaseClientMutex );
++	return g_nLeaseClientFd >= 0 && !g_bLeaseClientSuspended;
++}
++
++bool drm_lease_companion_suspend( int nTimeoutMs )
++{
++	std::unique_lock<std::mutex> lock( g_leaseClientMutex );
++	if ( g_nLeaseClientFd < 0 || g_bLeaseClientSuspended )
++		return true;
++	if ( !g_bLeaseClientYields || g_bLeaseClientSuspendPending )
++		return false;
++	const uint64_t uGeneration = g_uLeaseClientGeneration;
++	g_bLeaseClientSuspendPending = true;
++	if ( !lease_send_control( DrmLeaseEventType::Suspend ) )
++	{
++		g_bLeaseClientSuspendPending = false;
++		return false;
++	}
++	g_leaseClientCv.wait_for( lock, std::chrono::milliseconds( nTimeoutMs ),
++		[&] { return g_bLeaseClientSuspended || g_uLeaseClientGeneration != uGeneration; } );
++	g_bLeaseClientSuspendPending = false;
++	if ( g_uLeaseClientGeneration != uGeneration )
++		return false;
++	if ( !g_bLeaseClientSuspended )
++	{
++		drm_log.infof( "lease-connector: companion did not suspend in time" );
++		lease_send_control( DrmLeaseEventType::Resume );
++		return false;
++	}
++	return true;
++}
++
++// Steam only sleeps and locks the broker's screen, so the companion's panel
++// would stay lit and touchable. Caller holds g_leaseClientMutex.
++static void lease_update_companion_sleep()
++{
++	const bool bSleep = cv_drm_sleep_screens[ gamescope::GAMESCOPE_SCREEN_TYPE_INTERNAL ] || g_bLeaseCompanionLocked;
++	if ( g_nLeaseClientFd < 0 || bSleep == g_bLeaseCompanionAsleep )
++		return;
++	if ( lease_send_control( bSleep ? DrmLeaseEventType::Sleep : DrmLeaseEventType::Wake ) )
++		g_bLeaseCompanionAsleep = bSleep;
++}
++
++static void drm_lease_update_sleep()
++{
++	std::lock_guard lock( g_leaseClientMutex );
++	lease_update_companion_sleep();
++}
++
++void drm_lease_set_companion_locked( bool bLocked )
++{
++	std::lock_guard lock( g_leaseClientMutex );
++	g_bLeaseCompanionLocked = bLocked;
++	lease_update_companion_sleep();
++}
++
++void drm_lease_companion_resume()
++{
++	std::lock_guard lock( g_leaseClientMutex );
++	if ( g_nLeaseClientFd < 0 || !g_bLeaseClientSuspended )
++		return;
++	g_bLeaseClientSuspended = false;
++	if ( lease_send_control( DrmLeaseEventType::Resume ) )
++		drm_log.infof( "lease-connector: companion resumed" );
++}
++
++static void lease_socket_thread_run( struct drm_t *drm )
++{
++	pthread_setname_np( pthread_self(), "gs-lease-sock" );
++	int nClientFd = -1;
++
++	while ( drm->bLeaseThreadRunning.load() )
++	{
++		struct pollfd pfds[2] = {
++			{ .fd = drm->nLeaseSocketFd, .events = POLLIN },
++			{ .fd = nClientFd, .events = POLLIN },
++		};
++		int ret = poll( pfds, nClientFd >= 0 ? 2 : 1, 1000 );
+ 		if ( ret <= 0 )
+ 			continue;
+ 
+-		// Reap any disconnected companions first.
+-		for ( size_t i = clientFds.size(); i-- > 0; )
++		if ( nClientFd >= 0 && pfds[1].revents & ( POLLHUP | POLLERR | POLLNVAL ) )
++			lease_disconnect_client( nClientFd );
++
++		if ( nClientFd >= 0 && pfds[1].revents & POLLIN )
+ 		{
+-			short revents = pfds[ i + 1 ].revents;
+-			if ( revents & ( POLLHUP | POLLERR | POLLNVAL ) )
++			char request = 0;
++			ssize_t nRead = recv( nClientFd, &request, 1, MSG_DONTWAIT );
++			if ( nRead == 0 )
++				lease_disconnect_client( nClientFd );
++			else if ( nRead < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK )
++				lease_disconnect_client( nClientFd );
++			else if ( request == 'I' )
++			{
++				std::lock_guard lock( g_leaseClientMutex );
++				g_bLeaseClientWantsTouch = true;
++				drm_log.infof( "lease-connector: companion requested touch input" );
++			}
++			else if ( request == 'Y' )
+ 			{
+-				close( clientFds[ i ] );
+-				clientFds.erase( clientFds.begin() + i );
+-				int nRemaining = g_nActiveLeaseClients.fetch_sub( 1 ) - 1;
+-				drm_log.infof( "lease-connector: companion app disconnected (%d still connected)", nRemaining );
++				std::lock_guard lock( g_leaseClientMutex );
++				g_bLeaseClientYields = true;
++				drm_log.infof( "lease-connector: companion yields to drm-lease-v1 clients" );
++			}
++			else if ( request == 'A' )
++			{
++				bool bExpected;
++				{
++					std::lock_guard lock( g_leaseClientMutex );
++					bExpected = g_bLeaseClientSuspendPending;
++					if ( bExpected )
++						g_bLeaseClientSuspended = true;
++				}
++				g_leaseClientCv.notify_all();
++				if ( bExpected )
++					drm_log.infof( "lease-connector: companion suspended" );
+ 			}
+ 		}
+ 
+-		if ( !( pfds[ 0 ].revents & POLLIN ) )
++		if ( !( pfds[0].revents & POLLIN ) )
+ 			continue;
+ 
+-		int nClientFd = accept( drm->nLeaseSocketFd, nullptr, nullptr );
+-		if ( nClientFd < 0 )
++		int nAcceptedFd = accept4( drm->nLeaseSocketFd, nullptr, nullptr, SOCK_CLOEXEC );
++		if ( nAcceptedFd < 0 )
+ 			continue;
++		if ( nClientFd >= 0 )
++		{
++			send( nAcceptedFd, "B", 1, MSG_NOSIGNAL );
++			close( nAcceptedFd );
++			drm_log.infof( "lease-connector: rejected companion while lease is busy" );
++			continue;
++		}
+ 
+-		// Send the DRM lease fd via SCM_RIGHTS
+-		union {
+-			char buf[ CMSG_SPACE( sizeof(int) ) ];
+-			struct cmsghdr align;
+-		} u;
+-		memset( &u, 0, sizeof(u) );
+-
+-		char data = 'L';
+-		struct iovec iov = {};
+-		iov.iov_base = &data;
+-		iov.iov_len = 1;
+-
+-		struct msghdr msg = {};
+-		msg.msg_iov = &iov;
+-		msg.msg_iovlen = 1;
+-		msg.msg_control = u.buf;
+-		msg.msg_controllen = sizeof( u.buf );
+-
+-		struct cmsghdr *cmsg = CMSG_FIRSTHDR( &msg );
+-		cmsg->cmsg_level = SOL_SOCKET;
+-		cmsg->cmsg_type = SCM_RIGHTS;
+-		cmsg->cmsg_len = CMSG_LEN( sizeof(int) );
+-		memcpy( CMSG_DATA( cmsg ), &drm->nLeaseFd, sizeof(int) );
+-
+-		ssize_t nSent = sendmsg( nClientFd, &msg, 0 );
+-		if ( nSent < 0 )
++		std::unique_lock<std::mutex> grantLock( g_LeaseGrantMutex );
++		if ( g_nProtocolLeaseHolders.load() > 0 )
++		{
++			grantLock.unlock();
++			drm_log.infof( "lease-connector: refusing socket companion, lease is held via drm-lease-v1" );
++			close( nAcceptedFd );
++			continue;
++		}
++		if ( !lease_send_fd( nAcceptedFd, drm->nLeaseFd ) )
+ 		{
++			grantLock.unlock();
+ 			drm_log.errorf( "lease-connector: sendmsg failed: %s", strerror( errno ) );
+-			close( nClientFd );
++			close( nAcceptedFd );
++			continue;
+ 		}
+-		else
++
++		nClientFd = nAcceptedFd;
+ 		{
+-			// Keep the client fd open. The companion is expected to hold its
+-			// end of the socket for its entire lifetime; closing it signals
+-			// us that it's gone and touch events should flow to wlserver again.
+-			clientFds.push_back( nClientFd );
+-			int nNow = g_nActiveLeaseClients.fetch_add( 1 ) + 1;
+-			drm_log.infof( "lease-connector: sent lease fd to companion app (%d connected)", nNow );
++			std::lock_guard lock( g_leaseClientMutex );
++			g_nLeaseClientFd = nClientFd;
++			g_bLeaseClientWantsTouch = false;
++			g_bLeaseClientYields = false;
++			g_bLeaseClientSuspendPending = false;
++			g_bLeaseClientSuspended = false;
++			g_uLeaseClientGeneration++;
+ 		}
++		g_nActiveLeaseClients.fetch_add( 1 );
++		grantLock.unlock();
++		drm_log.infof( "lease-connector: sent lease fd to companion app" );
++		drm_lease_update_sleep();
+ 	}
+ 
+-	for ( int cfd : clientFds )
+-		close( cfd );
+-	if ( !clientFds.empty() )
+-		g_nActiveLeaseClients.fetch_sub( (int)clientFds.size() );
++	lease_disconnect_client( nClientFd );
+ }
+ 
+ bool init_drm(struct drm_t *drm, int width, int height, int refresh)
+@@ -1760,6 +1982,15 @@ bool init_drm(struct drm_t *drm, int width, int height, int refresh)
+ 		return false;
+ 	}
+ 
++	// The cap hides the legacy plane color properties, which amdgpu's path still needs.
++	if ( cv_drm_plane_luts && !g_bForceDisableColorMgmt )
++	{
++		drmVersion *pVersion = drmGetVersion( drm->fd );
++		if ( pVersion && !strcmp( pVersion->name, "msm" ) )
++			drmSetClientCap( drm->fd, DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE, 1 );
++		drmFreeVersion( pVersion );
++	}
++
+ 	if (drmGetCap(drm->fd, DRM_CAP_CURSOR_WIDTH, &drm->cursor_width) != 0) {
+ 		drm->cursor_width = 64;
+ 	}
+@@ -1971,6 +2202,15 @@ bool init_drm(struct drm_t *drm, int width, int height, int refresh)
+ 					drm->leasedPlaneIds.insert( uPlaneId );
+ 					drm->uLeaseId = uLeaseId;
+ 					drm->nLeaseFd = nLeaseFd;
++					drm->uLeasedConnectorId = uConnectorId;
++					drm->sLeasedConnectorName = pLeaseConnector->GetName();
++					drm->leaseBlankProperties = {{
++						{ uConnectorId, pLeaseConnector->GetProperties().CRTC_ID->GetPropertyId() },
++						{ uCRTCId, pLeaseCRTC->GetProperties().ACTIVE->GetPropertyId() },
++						{ uCRTCId, pLeaseCRTC->GetProperties().MODE_ID->GetPropertyId() },
++						{ uPlaneId, pLeasePlane->GetProperties().FB_ID->GetPropertyId() },
++						{ uPlaneId, pLeasePlane->GetProperties().CRTC_ID->GetPropertyId() },
++					}};
+ 
+ 					drm_log.infof( "lease-connector: leased '%s' (connector=%u, crtc=%u, plane=%u) -> fd=%d, lessee=%u",
+ 						g_sLeaseConnectorName, uConnectorId, uCRTCId, uPlaneId, nLeaseFd, uLeaseId );
+@@ -2152,8 +2392,10 @@ bool init_drm(struct drm_t *drm, int width, int height, int refresh)
+ 	return true;
+ }
+ 
+-void OnSleepScreenChanged( gamescope::ConVar<bool> & )
++void OnSleepScreenChanged( gamescope::ConVar<bool> &cv )
+ {
++	if ( &cv == &cv_drm_sleep_screens[ gamescope::GAMESCOPE_SCREEN_TYPE_INTERNAL ] )
++		drm_lease_update_sleep();
+ 	force_repaint();
+ }
+ 
+@@ -2193,19 +2435,23 @@ void finish_drm(struct drm_t *drm)
+ 	}
+ 
+ 	// Revoke any active DRM lease before cleaning up
+-	if ( drm->uLeaseId != 0 )
+-	{
+-		drmModeRevokeLease( drm->fd, drm->uLeaseId );
+-		drm->uLeaseId = 0;
+-	}
+-	if ( drm->nLeaseFd >= 0 )
+ 	{
+-		close( drm->nLeaseFd );
+-		drm->nLeaseFd = -1;
++		// A release on either frontend may still be blanking the leased objects.
++		std::scoped_lock grantLock( g_LeaseGrantMutex );
++		if ( drm->uLeaseId != 0 )
++		{
++			drmModeRevokeLease( drm->fd, drm->uLeaseId );
++			drm->uLeaseId = 0;
++		}
++		if ( drm->nLeaseFd >= 0 )
++		{
++			close( drm->nLeaseFd );
++			drm->nLeaseFd = -1;
++		}
++		drm->leasedConnectorIds.clear();
++		drm->leasedCRTCIds.clear();
++		drm->leasedPlaneIds.clear();
+ 	}
+-	drm->leasedConnectorIds.clear();
+-	drm->leasedCRTCIds.clear();
+-	drm->leasedPlaneIds.clear();
+ 
+ 	// Disable all connectors, CRTCs and planes. This is necessary to leave a
+ 	// clean KMS state behind. Some other KMS clients might not support all of
+@@ -2252,6 +2498,9 @@ void finish_drm(struct drm_t *drm)
+ 		if ( pCRTC->GetProperties().DEGAMMA_LUT )
+ 			pCRTC->GetProperties().DEGAMMA_LUT->SetPendingValue( req, 0, true );
+ 
++		if ( pCRTC->GetProperties().DPU_3D_LUT )
++			pCRTC->GetProperties().DPU_3D_LUT->SetPendingValue( req, 0, true );
++
+ 		if ( pCRTC->GetProperties().CTM )
+ 			pCRTC->GetProperties().CTM->SetPendingValue( req, 0, true );
+ 
+@@ -2314,6 +2563,9 @@ void finish_drm(struct drm_t *drm)
+ 
+ 		if ( pPlane->GetProperties().AMD_PLANE_BLEND_LUT )
+ 			pPlane->GetProperties().AMD_PLANE_BLEND_LUT->SetPendingValue( req, 0, true );
++
++		if ( pPlane->GetProperties().COLOR_PIPELINE )
++			pPlane->GetProperties().COLOR_PIPELINE->SetPendingValue( req, 0, true );
+ 	}
+ 
+ 	// We can't do a non-blocking commit here or else risk EBUSY in case the
+@@ -2534,6 +2786,7 @@ struct LiftoffStateCacheEntry
+ 		drm_color_range    colorRange;
+ 		GamescopeAppTextureColorspace colorspace;
+ 		AlphaBlendingMode_t eAlphaBlendingMode;
++		bool applyColorMgmt;
+ 	} layerState[ k_nMaxLayers ];
+ 
+ 	bool operator == (const LiftoffStateCacheEntry& entry) const
+@@ -2662,6 +2915,43 @@ static inline uint32_t ColorSpaceToEOTFIndex( GamescopeAppTextureColorspace colo
+ }
+ 
+ 
++// liftoff cannot place per-plane colorop properties, so after it picks the planes each
++// one gets the tables of its layer's EOTF and the finished request is tested once more.
++static int drm_set_plane_luts( struct drm_t *drm, const FrameInfo_t *frameInfo )
++{
++	for ( std::unique_ptr< gamescope::CDRMPlane > &pPlane : drm->planes )
++	{
++		if ( !pPlane->GetLutPipeline() )
++			continue;
++
++		const FrameInfo_t::Layer_t *pLayer = nullptr;
++		for ( int i = 0; i < frameInfo->layers.count(); i++ )
++		{
++			struct liftoff_plane *pLoPlane = liftoff_layer_get_plane( drm->lo_layers[ i ] );
++			if ( pLoPlane && liftoff_plane_get_id( pLoPlane ) == pPlane->GetObjectId() )
++				pLayer = &frameInfo->layers.get( i );
++		}
++
++		if ( !pLayer || !pLayer->applyColorMgmt )
++			continue;
++
++		// Not a layout failure, so kept out of the liftoff state cache.
++		uint32_t uEOTF = ColorSpaceToEOTFIndex( pLayer->colorspace );
++		if ( !drm->pending.shaperlut_id[ uEOTF ] || !drm->pending.lut3d_id[ uEOTF ] )
++			return -EAGAIN;
++
++		auto &props = pPlane->GetProperties();
++		props.COLOR_PIPELINE->SetPendingValue( drm->req, pPlane->GetLutPipeline(), false );
++		props.IGC_DATA->SetPendingValue( drm->req, drm->pending.shaperlut_id[ uEOTF ]->GetBlobValue(), false );
++		props.IGC_BYPASS->SetPendingValue( drm->req, 0, false );
++		props.LUT3D_DATA->SetPendingValue( drm->req, drm->pending.lut3d_id[ uEOTF ]->GetBlobValue(), false );
++		props.LUT3D_BYPASS->SetPendingValue( drm->req, 0, false );
++	}
++
++	return drmModeAtomicCommit( drm->fd, drm->req,
++		( drm->flags & ~DRM_MODE_PAGE_FLIP_EVENT ) | DRM_MODE_ATOMIC_TEST_ONLY, nullptr );
++}
++
+ LiftoffStateCacheEntry FrameInfoToLiftoffStateCacheEntry( struct drm_t *drm, const FrameInfo_t *frameInfo )
+ {
+ 	LiftoffStateCacheEntry entry{};
+@@ -2709,6 +2999,7 @@ LiftoffStateCacheEntry FrameInfoToLiftoffStateCacheEntry( struct drm_t *drm, con
+ 			entry.layerState[i].colorspace = frameInfo->layers.get( i ).colorspace;
+ 		}
+ 		entry.layerState[i].eAlphaBlendingMode = frameInfo->layers.get( i ).eAlphaBlendingMode;
++		entry.layerState[i].applyColorMgmt = frameInfo->layers.get( i ).applyColorMgmt;
+ 	}
+ 
+ 	return entry;
+@@ -2856,6 +3147,61 @@ namespace gamescope
+ 			m_Props.AMD_PLANE_LUT3D          = CDRMAtomicProperty::Instantiate( "AMD_PLANE_LUT3D",          this, *rawProperties );
+ 			m_Props.AMD_PLANE_BLEND_TF       = CDRMAtomicProperty::Instantiate( "AMD_PLANE_BLEND_TF",       this, *rawProperties );
+ 			m_Props.AMD_PLANE_BLEND_LUT      = CDRMAtomicProperty::Instantiate( "AMD_PLANE_BLEND_LUT",      this, *rawProperties );
++			m_Props.COLOR_PIPELINE           = CDRMAtomicProperty::Instantiate( "COLOR_PIPELINE",           this, *rawProperties );
++			FindLutPipeline();
++		}
++	}
++
++	void CDRMPlane::FindLutPipeline()
++	{
++		m_ulLutPipeline = 0;
++		if ( !m_Props.COLOR_PIPELINE )
++			return;
++
++		drmModePropertyRes *pPipelines = drmModeGetProperty( g_DRM.fd, m_Props.COLOR_PIPELINE->GetPropertyId() );
++		if ( !pPipelines )
++			return;
++		defer( drmModeFreeProperty( pPipelines ) );
++
++		auto IsColorop = []( const DRMObjectRawProperties &props, drm_colorop_type eType, uint64_t ulSize )
++		{
++			auto type = props.find( "TYPE" );
++			auto size = props.find( "SIZE" );
++			return type != props.end() && size != props.end() &&
++				type->second.ulValue == eType && size->second.ulValue == ulSize;
++		};
++
++		for ( int i = 0; i < pPipelines->count_enums; i++ )
++		{
++			uint64_t ulHead = pPipelines->enums[i].value;
++			if ( !ulHead )
++				continue;
++
++			auto pIgc = std::make_unique<CDRMColorop>( ulHead );
++			auto igcProps = pIgc->GetRawProperties();
++			if ( !igcProps || !IsColorop( *igcProps, DRM_COLOROP_1D_LUT, 257 ) || !igcProps->contains( "NEXT" ) )
++				continue;
++
++			auto pLut3D = std::make_unique<CDRMColorop>( igcProps->at( "NEXT" ).ulValue );
++			auto lut3dProps = pLut3D->GetRawProperties();
++			if ( !lut3dProps || !IsColorop( *lut3dProps, DRM_COLOROP_3D_LUT, 17 ) )
++				continue;
++
++			auto igcData     = CDRMAtomicProperty::Instantiate( "DATA",   pIgc.get(),   *igcProps );
++			auto igcBypass   = CDRMAtomicProperty::Instantiate( "BYPASS", pIgc.get(),   *igcProps );
++			auto lut3dData   = CDRMAtomicProperty::Instantiate( "DATA",   pLut3D.get(), *lut3dProps );
++			auto lut3dBypass = CDRMAtomicProperty::Instantiate( "BYPASS", pLut3D.get(), *lut3dProps );
++			if ( !igcData || !igcBypass || !lut3dData || !lut3dBypass )
++				continue;
++
++			m_Props.IGC_DATA = igcData;
++			m_Props.IGC_BYPASS = igcBypass;
++			m_Props.LUT3D_DATA = lut3dData;
++			m_Props.LUT3D_BYPASS = lut3dBypass;
++			m_pIgc = std::move( pIgc );
++			m_pLut3D = std::move( pLut3D );
++			m_ulLutPipeline = ulHead;
++			return;
+ 		}
+ 	}
+ 
+@@ -2880,6 +3226,7 @@ namespace gamescope
+ 			m_Props.GAMMA_LUT           = CDRMAtomicProperty::Instantiate( "GAMMA_LUT",           this, *rawProperties );
+ 			m_Props.DEGAMMA_LUT         = CDRMAtomicProperty::Instantiate( "DEGAMMA_LUT",         this, *rawProperties );
+ 			m_Props.CTM                 = CDRMAtomicProperty::Instantiate( "CTM",                 this, *rawProperties );
++			m_Props.DPU_3D_LUT          = CDRMAtomicProperty::Instantiate( "DPU_3D_LUT",          this, *rawProperties );
+ 			m_Props.VRR_ENABLED         = CDRMAtomicProperty::Instantiate( "VRR_ENABLED",         this, *rawProperties );
+ 			m_Props.OUT_FENCE_PTR       = CDRMAtomicProperty::Instantiate( "OUT_FENCE_PTR",       this, *rawProperties );
+ 			m_Props.AMD_CRTC_REGAMMA_TF = CDRMAtomicProperty::Instantiate( "AMD_CRTC_REGAMMA_TF", this, *rawProperties );
+@@ -3048,20 +3395,54 @@ namespace gamescope
+ 
+ 	void CDRMConnector::ParseEDID()
+ 	{
+-		if ( !GetProperties().EDID )
+-			return;
++		if ( GetProperties().EDID )
++		{
++			const uint64_t ulBlobId = GetProperties().EDID->GetCurrentValue();
++			if ( ulBlobId )
++			{
++				drmModePropertyBlobRes *pBlob = drmModeGetPropertyBlob( g_DRM.fd, ulBlobId );
++				if ( pBlob )
++				{
++					defer( drmModeFreePropertyBlob( pBlob ) );
++					const uint8_t *pDataPointer = reinterpret_cast<const uint8_t *>( pBlob->data );
++					m_Mutable.EdidData = std::vector<uint8_t>{ pDataPointer, pDataPointer + pBlob->length };
++					m_Mutable.bHasPhysicalEdid = true;
++				}
++			}
++		}
+ 
+-		uint64_t ulBlobId = GetProperties().EDID->GetCurrentValue();
+-		if ( !ulBlobId )
+-			return;
++		if ( m_Mutable.EdidData.empty() && GetScreenType() == GAMESCOPE_SCREEN_TYPE_INTERNAL )
++		{
++			const drmModeModeInfo *pPreferredMode = find_mode( m_pConnector.get(), 0, 0, 0 );
++			if ( pPreferredMode && !( pPreferredMode->flags & DRM_MODE_FLAG_INTERLACE ) )
++			{
++				m_Mutable.bHasPhysicalEdid = false;
++				m_Mutable.EdidData = GenerateSimpleEdid( EdidModeInfo
++				{
++					.clockKHz = static_cast<uint32_t>( pPreferredMode->clock ),
++					.hdisplay = pPreferredMode->hdisplay,
++					.hsyncStart = pPreferredMode->hsync_start,
++					.hsyncEnd = pPreferredMode->hsync_end,
++					.htotal = pPreferredMode->htotal,
++					.vdisplay = pPreferredMode->vdisplay,
++					.vsyncStart = pPreferredMode->vsync_start,
++					.vsyncEnd = pPreferredMode->vsync_end,
++					.vtotal = pPreferredMode->vtotal,
++					.physicalWidthMm = m_pConnector->mmWidth > 0 ? static_cast<uint32_t>( m_pConnector->mmWidth ) : 0,
++					.physicalHeightMm = m_pConnector->mmHeight > 0 ? static_cast<uint32_t>( m_pConnector->mmHeight ) : 0,
++					.hsyncPositive = !!( pPreferredMode->flags & DRM_MODE_FLAG_PHSYNC ),
++					.vsyncPositive = !!( pPreferredMode->flags & DRM_MODE_FLAG_PVSYNC ),
++				} );
++				if ( !m_Mutable.EdidData.empty() )
++				{
++					drm_log.infof( "Generated synthetic EDID for EDID-less internal connector %s from mode %s",
++						m_Mutable.szName, pPreferredMode->name );
++				}
++			}
++		}
+ 
+-		drmModePropertyBlobRes *pBlob = drmModeGetPropertyBlob( g_DRM.fd, ulBlobId );
+-		if ( !pBlob )
++		if ( m_Mutable.EdidData.empty() )
+ 			return;
+-		defer( drmModeFreePropertyBlob( pBlob ) );
+-
+-		const uint8_t *pDataPointer = reinterpret_cast<const uint8_t *>( pBlob->data );
+-		m_Mutable.EdidData = std::vector<uint8_t>{ pDataPointer, pDataPointer + pBlob->length };
+ 
+ 		di_info *pInfo = di_info_parse_edid( m_Mutable.EdidData.data(), m_Mutable.EdidData.size() );
+ 		if ( !pInfo )
+@@ -3114,7 +3495,19 @@ namespace gamescope
+ 		{
+ 			CScriptScopedLock script;
+ 
+-			auto oKnownDisplay = script.Manager().Gamescope().Config.LookupDisplay( script, m_Mutable.szMakePNP, pProduct->product, m_Mutable.szModel, m_Mutable.szDataString );
++			const bool bInternal = GetScreenType() == GAMESCOPE_SCREEN_TYPE_INTERNAL;
++			const char *pszDeviceId = bInternal ? getenv( "GAMESCOPE_INTERNAL_DEVICE_ID" ) : nullptr;
++			auto oKnownDisplay = script.Manager().Gamescope().Config.LookupDisplay( script, GamescopeDisplayLookupInfo
++			{
++				.vendor = m_Mutable.szMakePNP,
++				.product = pProduct->product,
++				.model = m_Mutable.szModel,
++				.dataString = m_Mutable.szDataString,
++				.connector = m_Mutable.szName,
++				.deviceId = pszDeviceId ? pszDeviceId : "",
++				.internal = bInternal,
++				.hasEdid = m_Mutable.bHasPhysicalEdid,
++			} );
+ 			if ( oKnownDisplay )
+ 			{
+ 				sol::table tTable = oKnownDisplay->second;
+@@ -3213,9 +3606,11 @@ namespace gamescope
+ 					bHasKnownHDRInfo = true;
+ 				}
+ 			}
+-			else
++			if ( m_Mutable.ValidDynamicRefreshRates.empty() )
+ 			{
+-				// Unknown display, see if there are any other refresh rates in the EDID we can get.
++				// No display-specific rates (unknown display, or a known profile
++				// without a dynamic modegen); collect the connector's own
++				// refresh rates so the kernel mode list stays usable.
+ 				if ( GetScreenType() == GAMESCOPE_SCREEN_TYPE_INTERNAL || cv_drm_allow_dynamic_modes_for_external_display )
+ 				{
+ 					const drmModeModeInfo *pPreferredMode = find_mode( m_pConnector.get(), 0, 0, 0 );
+@@ -3557,6 +3952,14 @@ drm_prepare_liftoff( struct drm_t *drm, const struct FrameInfo_t *frameInfo, boo
+ 		}
+ 	}
+ 
++	// liftoff's allocation tests must not inherit last frame's pipelines; a pipeline
++	// set again below wins, as the last value of a property in a request does.
++	for ( std::unique_ptr< gamescope::CDRMPlane > &pPlane : drm->planes )
++	{
++		if ( pPlane->GetLutPipeline() )
++			pPlane->GetProperties().COLOR_PIPELINE->SetPendingValue( drm->req, 0, false );
++	}
++
+ 	struct liftoff_output_apply_options lo_options = {
+ 		.timeout_ns = std::numeric_limits<int64_t>::max()
+ 	};
+@@ -3595,6 +3998,9 @@ drm_prepare_liftoff( struct drm_t *drm, const struct FrameInfo_t *frameInfo, boo
+ 			ret = -EINVAL;
+ 	}
+ 
++	if ( ret == 0 && drm->bPlaneLuts )
++		ret = drm_set_plane_luts( drm, frameInfo );
++
+ 	// If we aren't modesetting and we got -EINVAL, that means that we
+ 	// probably can't do this layout, so add it to our state cache so we don't
+ 	// try it again.
+@@ -3740,6 +4146,30 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
+ 			drm->needs_modeset = true;
+ 	}
+ 
++	// A sleeping screen holds no output LUTs, so its desired state is "not applied";
++	// otherwise every repaint while asleep would see a mismatch and ask for a modeset.
++	const bool bSleep = drm->pConnector && ( cv_drm_sleep_screens[ drm->pConnector->GetScreenType() ] ||
++		( g_sDrmLeaseClientSocket && frameInfo->layers.count() == 0 ) );
++
++	// The output LUTs change on this request when they go on or off (which changes
++	// the display blocks the CRTC owns and needs a modeset) or when their contents do;
++	// neither can ride on an async flip.
++	bool bOutputLutChange = false;
++	if ( drm->pCRTC && drm->pCRTC->GetProperties().DPU_3D_LUT && !drm_supports_color_mgmt( drm ) )
++	{
++		bool bApply = !bSleep && frameInfo->outputLuts && drm->pending.output_degamma && drm->pending.output_lut3d;
++		if ( bApply != drm->current.output_luts_applied )
++		{
++			drm->needs_modeset = true;
++			bOutputLutChange = true;
++		}
++		else if ( bApply && ( drm->pending.output_degamma != drm->current.output_degamma ||
++			drm->pending.output_lut3d != drm->current.output_lut3d ) )
++		{
++			bOutputLutChange = true;
++		}
++	}
++
+ 	drm->m_FbIdsInRequest.clear();
+ 
+ 	bool needs_modeset = drm->needs_modeset.exchange(false);
+@@ -3771,15 +4201,14 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
+ 
+ 	// We do internal refcounting with these events
+ 
+-	bool bSleep = false;
+ 	if ( drm->pConnector )
+ 	{
+-		bSleep = cv_drm_sleep_screens[ drm->pConnector->GetScreenType() ];
+-
+ 		bool bCurrentlyAsleep = drm->pConnector->GetProperties().CRTC_ID->GetCurrentValue() == 0;
+ 
+ 		if ( bCurrentlyAsleep != bSleep )
+ 			needs_modeset = true;
++		if ( bSleep )
++			drm->pending.output_luts_applied = false;
+ 	}
+ 
+ 	if ( !bSleep )
+@@ -3787,7 +4216,7 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
+ 		if ( drm->pCRTC != nullptr )
+ 			flags |= DRM_MODE_PAGE_FLIP_EVENT;
+ 
+-		if ( async || g_bForceAsyncFlips )
++		if ( ( async || g_bForceAsyncFlips ) && !bOutputLutChange )
+ 			flags |= DRM_MODE_PAGE_FLIP_ASYNC;
+ 	}
+ 
+@@ -3842,6 +4271,9 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
+ 			if ( pCRTC->GetProperties().DEGAMMA_LUT )
+ 				pCRTC->GetProperties().DEGAMMA_LUT->SetPendingValue( drm->req, 0, bForceInRequest );
+ 
++			if ( pCRTC->GetProperties().DPU_3D_LUT )
++				pCRTC->GetProperties().DPU_3D_LUT->SetPendingValue( drm->req, 0, bForceInRequest );
++
+ 			if ( pCRTC->GetProperties().CTM )
+ 				pCRTC->GetProperties().CTM->SetPendingValue( drm->req, 0, bForceInRequest );
+ 
+@@ -3875,7 +4307,7 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
+ 			if ( drm->pCRTC->GetProperties().GAMMA_LUT )
+ 				drm->pCRTC->GetProperties().GAMMA_LUT->SetPendingValue( drm->req, 0, true );
+ 
+-			if ( drm->pCRTC->GetProperties().DEGAMMA_LUT )
++			if ( drm->pCRTC->GetProperties().DEGAMMA_LUT && !drm->pCRTC->GetProperties().DPU_3D_LUT )
+ 				drm->pCRTC->GetProperties().DEGAMMA_LUT->SetPendingValue( drm->req, 0, true );
+ 
+ 			if ( drm->pCRTC->GetProperties().CTM )
+@@ -3904,6 +4336,14 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
+ 
+ 	if ( drm->pCRTC && !bSleep )
+ 	{
++		if ( drm->pCRTC->GetProperties().DEGAMMA_LUT && drm->pCRTC->GetProperties().DPU_3D_LUT && !drm_supports_color_mgmt( drm ) )
++		{
++			bool bApply = frameInfo->outputLuts && drm->pending.output_degamma && drm->pending.output_lut3d;
++			drm->pending.output_luts_applied = bApply;
++			drm->pCRTC->GetProperties().DEGAMMA_LUT->SetPendingValue( drm->req, bApply ? drm->pending.output_degamma->GetBlobValue() : 0lu, bForceInRequest );
++			drm->pCRTC->GetProperties().DPU_3D_LUT->SetPendingValue( drm->req, bApply ? drm->pending.output_lut3d->GetBlobValue() : 0lu, bForceInRequest );
++		}
++
+ 		if ( drm->pCRTC->GetProperties().AMD_CRTC_REGAMMA_TF )
+ 		{
+ 			if ( !cv_drm_debug_disable_regamma_tf )
+@@ -4041,14 +4481,113 @@ gamescope::GamescopeScreenType drm_get_screen_type(struct drm_t *drm)
+ 	return drm->pConnector->GetScreenType();
+ }
+ 
+-bool drm_update_color_mgmt(struct drm_t *drm)
++// The DPU's post-blend DEGAMMA_LUT (256) and DPU_3D_LUT (17^3) take the
++// gamma 2.2 shaper and 3D LUT the shader would apply; the shaper is
++// interpolated down from its 4096 entries.
++static bool drm_update_output_luts(struct drm_t *drm)
+ {
+-	if ( !drm_supports_color_mgmt( drm ) )
++	static constexpr uint32_t k_nDegammaSize = 256;
++	const gamescope_color_mgmt_luts &luts = g_ColorMgmtLuts[EOTF_Gamma22];
++	std::array<uint16_t, k_nDegammaSize * 4> degamma;
++
++	if ( !luts.HasLuts() )
++	{
++		drm->pending.output_degamma = nullptr;
++		drm->pending.output_lut3d = nullptr;
+ 		return true;
++	}
++
++	for ( uint32_t i = 0; i < k_nDegammaSize; i++ )
++	{
++		// entry i of both tables sits at i / (size - 1)
++		uint32_t pos = i * ( s_nLutSize1d - 1 );
++		uint32_t src = pos / ( k_nDegammaSize - 1 );
++		uint32_t frac = pos % ( k_nDegammaSize - 1 );
++		uint32_t next = std::min( src + 1, s_nLutSize1d - 1 );
++		for ( uint32_t c = 0; c < 3; c++ )
++		{
++			uint32_t a = luts.lut1d[src * 4 + c];
++			uint32_t b = luts.lut1d[next * 4 + c];
++			degamma[i * 4 + c] = ( a * ( k_nDegammaSize - 1 - frac ) + b * frac + ( k_nDegammaSize - 1 ) / 2 ) / ( k_nDegammaSize - 1 );
++		}
++		degamma[i * 4 + 3] = 0;
++	}
++
++	std::shared_ptr<gamescope::BackendBlob> pDegamma = GetBackend()->CreateBackendBlob( degamma );
++	std::shared_ptr<gamescope::BackendBlob> pLut3D = GetBackend()->CreateBackendBlob( luts.lut3d );
++	if ( !pDegamma || !pLut3D )
++		return false;
++
++	drm->pending.output_degamma = std::move( pDegamma );
++	drm->pending.output_lut3d = std::move( pLut3D );
++	return true;
++}
++
++// The colorop tables: IGC entry i sits at i / (size - 1) like the shaper's, and
++// the 3D LUT is red fastest like the shader's, so both are plain conversions.
++static bool drm_update_plane_luts(struct drm_t *drm)
++{
++	static constexpr uint32_t k_nIgcSize = 257;
++	static constexpr uint32_t k_nLut3DSize = s_nLutEdgeSize3d * s_nLutEdgeSize3d * s_nLutEdgeSize3d;
++	auto ToLut32 = []( uint16_t val ) { return uint32_t( val ) * 0x10001u; };
++
++	for ( uint32_t e = 0; e < EOTF_Count; e++ )
++	{
++		const gamescope_color_mgmt_luts &luts = g_ColorMgmtLuts[e];
++		drm->pending.shaperlut_id[e] = nullptr;
++		drm->pending.lut3d_id[e] = nullptr;
++		if ( !luts.HasLuts() )
++			continue;
++
++		std::array<drm_color_lut32, k_nIgcSize> igc{};
++		for ( uint32_t i = 0; i < k_nIgcSize; i++ )
++		{
++			uint32_t pos = i * ( s_nLutSize1d - 1 );
++			uint32_t src = pos / ( k_nIgcSize - 1 );
++			uint32_t frac = pos % ( k_nIgcSize - 1 );
++			uint32_t next = std::min( src + 1, s_nLutSize1d - 1 );
++			uint32_t *pOut[3] = { &igc[i].red, &igc[i].green, &igc[i].blue };
++			for ( uint32_t c = 0; c < 3; c++ )
++			{
++				uint64_t a = ToLut32( luts.lut1d[src * 4 + c] );
++				uint64_t b = ToLut32( luts.lut1d[next * 4 + c] );
++				*pOut[c] = ( a * ( k_nIgcSize - 1 - frac ) + b * frac + ( k_nIgcSize - 1 ) / 2 ) / ( k_nIgcSize - 1 );
++			}
++		}
++
++		auto pLut3D = std::make_unique<std::array<drm_color_lut32, k_nLut3DSize>>();
++		for ( uint32_t n = 0; n < k_nLut3DSize; n++ )
++			( *pLut3D )[n] = { ToLut32( luts.lut3d[n * 4] ), ToLut32( luts.lut3d[n * 4 + 1] ), ToLut32( luts.lut3d[n * 4 + 2] ), 0 };
+ 
++		drm->pending.shaperlut_id[e] = GetBackend()->CreateBackendBlob( igc );
++		drm->pending.lut3d_id[e] = GetBackend()->CreateBackendBlob( *pLut3D );
++		if ( !drm->pending.shaperlut_id[e] || !drm->pending.lut3d_id[e] )
++			return false;
++	}
++	return true;
++}
++
++bool drm_update_color_mgmt(struct drm_t *drm)
++{
+ 	if ( g_ColorMgmt.serial == drm->current.color_mgmt_serial )
+ 		return true;
+ 
++	if ( drm->bPlaneLuts )
++	{
++		// A failed blob keeps the old serial so the next frame retries.
++		if ( drm_update_plane_luts( drm ) )
++			drm->pending.color_mgmt_serial = g_ColorMgmt.serial;
++		return true;
++	}
++
++	if ( !drm_supports_color_mgmt( drm ) )
++	{
++		// A failed blob keeps the old serial so the next frame retries.
++		if ( GetBackend()->SupportsOutputLUTs() && drm_update_output_luts( drm ) )
++			drm->pending.color_mgmt_serial = g_ColorMgmt.serial;
++		return true;
++	}
++
+ 	drm->pending.color_mgmt_serial = g_ColorMgmt.serial;
+ 
+ 	for ( uint32_t i = 0; i < EOTF_Count; i++ )
+@@ -4319,6 +4858,98 @@ const char *drm_get_device_name(struct drm_t *drm)
+ 	return drm->device_name;
+ }
+ 
++bool drm_lease_available()
++{
++	return g_DRM.nLeaseFd >= 0;
++}
++
++int drm_lease_dup_fd()
++{
++	if ( g_DRM.nLeaseFd < 0 )
++		return -1;
++	return fcntl( g_DRM.nLeaseFd, F_DUPFD_CLOEXEC, 0 );
++}
++
++int drm_lease_open_enum_fd()
++{
++	if ( !g_DRM.device_name )
++		return -1;
++
++	int nFd = open( g_DRM.device_name, O_RDWR | O_CLOEXEC );
++	if ( nFd < 0 )
++		return -1;
++
++	// Opening the primary node implicitly grants DRM master when none is
++	// held (e.g. mid VT switch). drm_fd must never carry master.
++	if ( drmIsMaster( nFd ) && drmDropMaster( nFd ) != 0 )
++	{
++		drm_log.errorf( "drm-lease: enum fd unexpectedly master and drop failed" );
++		close( nFd );
++		return -1;
++	}
++
++	return nFd;
++}
++
++const char *drm_lease_connector_name()
++{
++	return g_DRM.sLeasedConnectorName.c_str();
++}
++
++// Caller holds g_LeaseGrantMutex.
++void drm_lease_blank()
++{
++	if ( g_DRM.nLeaseFd < 0 )
++		return;
++
++	drmModeAtomicReq *pRequest = drmModeAtomicAlloc();
++	if ( !pRequest )
++		return;
++	defer( drmModeAtomicFree( pRequest ) );
++
++	for ( const auto &[ uObjectId, uPropertyId ] : g_DRM.leaseBlankProperties )
++	{
++		if ( drmModeAtomicAddProperty( pRequest, uObjectId, uPropertyId, 0 ) < 0 )
++		{
++			drm_log.errorf( "lease-connector: failed to build blank request for '%s'", g_DRM.sLeasedConnectorName.c_str() );
++			return;
++		}
++	}
++
++	if ( drmModeAtomicCommit( g_DRM.fd, pRequest, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr ) != 0 )
++	{
++		drm_log.errorf_errno( "lease-connector: failed to blank '%s'", g_DRM.sLeasedConnectorName.c_str() );
++		return;
++	}
++
++	drm_log.infof( "lease-connector: blanked '%s'", g_DRM.sLeasedConnectorName.c_str() );
++}
++
++uint32_t drm_lease_connector_id()
++{
++	return g_DRM.uLeasedConnectorId;
++}
++
++bool drm_lease_client_quiesce()
++{
++	// Runs on the wlserver thread, which a present's modeset may need, so
++	// never block; bounded below the broker's wait so a late ack still counts.
++	for ( int i = 0; i < 70; i++ )
++	{
++		if ( g_leasePresentMutex.try_lock() )
++		{
++			const bool bIdle = g_DRM.uPendingFlipCount.load() == 0 &&
++				g_page_flip_handler_thread_parked.load( std::memory_order_acquire );
++			g_leasePresentMutex.unlock();
++			if ( bIdle )
++				return true;
++		}
++		std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
++	}
++	drm_log.errorf( "lease client: could not stop presenting while suspending" );
++	return false;
++}
++
+ std::pair<uint32_t, uint32_t> drm_get_connector_identifier(struct drm_t *drm)
+ {
+ 	if ( !drm->pConnector )
+@@ -4355,6 +4986,8 @@ namespace gamescope
+ 	public:
+ 		CDRMBackend()
+ 		{
++			for ( int i = 0; i < 3; i++ )
++				g_pPresentCtxs[i] = &m_PresentCtxs[i];
+ 		}
+ 
+ 		virtual ~CDRMBackend()
+@@ -4417,6 +5050,19 @@ namespace gamescope
+ 
+ 		virtual int Present( const FrameInfo_t *pFrameInfo, bool bAsync )
+ 		{
++			std::lock_guard leaseLock( g_leasePresentMutex );
++			if ( drm_lease_client_suspended() )
++				return 0;
++
++			if ( g_sDrmLeaseClientSocket && pFrameInfo->layers.count() == 0 )
++			{
++				if ( !g_DRM.pConnector || g_DRM.pConnector->GetProperties().CRTC_ID->GetCurrentValue() == 0 )
++					return 0;
++				if ( drm_prepare( &g_DRM, false, pFrameInfo ) != 0 )
++					return 0;
++				return Commit( pFrameInfo );
++			}
++
+ 			static uint64_t s_ulLastTime = get_time_in_nanos();
+ 			uint64_t ulNow = get_time_in_nanos();
+ 			drm_log.debugf( "CDRMBackend::Present Begin: %lu -> delta: %lu", ulNow, ulNow - s_ulLastTime );
+@@ -4457,24 +5103,53 @@ namespace gamescope
+ 			bNeedsFullComposite |= pFrameInfo->bFadingOut;
+ 			bNeedsFullComposite |= !g_reshade_effect.empty();
+ 
++			const bool bSupportsHardwareColorManagement = SupportsColorManagement() || g_DRM.bPlaneLuts;
++			if ( g_DRM.bPlaneLuts )
++			{
++				// scRGB needs a transfer function ahead of the shaper, which the plane
++				// pipeline lacks; per-layer CTMs and YCbCr stay in the shader.
++				for ( int i = 0; i < pFrameInfo->layers.count(); i++ )
++				{
++					const FrameInfo_t::Layer_t &layer = pFrameInfo->layers.get( i );
++					if ( layer.applyColorMgmt )
++						bNeedsFullComposite |= layer.ctm || layer.isYcbcr() ||
++							( layer.colorspace != GAMESCOPE_APP_TEXTURE_COLORSPACE_LINEAR &&
++							  layer.colorspace != GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB &&
++							  layer.colorspace != GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ );
++				}
++			}
++
+ 			if ( g_bOutputHDREnabled )
+ 			{
+ 				bNeedsFullComposite |= g_bHDRItmEnable;
+-				if ( !SupportsColorManagement() )
++				bNeedsFullComposite |= DrmHdrOutputRequiresVulkanComposition(
++					g_bOutputHDREnabled,
++					bSupportsHardwareColorManagement,
++					pFrameInfo->outputEncodingEOTF,
++					pFrameInfo->layers.count(),
++					pFrameInfo->layers.get( 0 ).colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ,
++					pFrameInfo->outputLuts );
++				if ( !bSupportsHardwareColorManagement )
+ 				{
+-					bNeedsFullComposite |= ( pFrameInfo->layers.count() > 1 || pFrameInfo->layers.get( 0 ).colorspace != GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ );
+ 					// Scanout can't apply the LUT-baked backlight dim here.
+ 					bNeedsFullComposite |= g_ColorMgmt.current.flBacklightLutGain != 1.0f;
+ 				}
+ 			}
+ 			else
+ 			{
+-				if ( !SupportsColorManagement() )
++				if ( !bSupportsHardwareColorManagement )
+ 					bNeedsFullComposite |= ColorspaceIsHDR( pFrameInfo->layers.get( 0 ).colorspace );
+ 			}
+ 
+ 			bNeedsFullComposite |= !!(g_uCompositeDebug & CompositeDebugFlag::Heatmap);
+ 			bNeedsFullComposite |= g_uOutputRotation != 0; // can't rotate planes at scanout
++			// SDR color work that neither a plane nor the CRTC carries has to go through the shader.
++			if ( !bSupportsHardwareColorManagement && !pFrameInfo->outputLuts &&
++			     pFrameInfo->shaperLut[EOTF_Gamma22] )
++			{
++				for ( uint32_t i = 0; i < pFrameInfo->layers.count(); i++ )
++					bNeedsFullComposite |= !ColorspaceIsHDR( pFrameInfo->layers.get( i ).colorspace );
++			}
+ 
+ 			bool bDoComposite = true;
+ 			if ( !bNeedsFullComposite && !bWantsPartialComposite )
+@@ -4595,6 +5270,8 @@ namespace gamescope
+ 			FrameInfo_t presentCompFrameInfo = {};
+ 			presentCompFrameInfo.allowVRR = pFrameInfo->allowVRR;
+ 			presentCompFrameInfo.outputEncodingEOTF = pFrameInfo->outputEncodingEOTF;
++			// The composited frame keeps the output LUTs; turning them off would be a modeset.
++			presentCompFrameInfo.outputLuts = pFrameInfo->outputLuts;
+ 
+ 			if ( bNeedsFullComposite )
+ 			{
+@@ -4888,6 +5565,22 @@ namespace gamescope
+ 			return drm_supports_color_mgmt( &g_DRM );
+ 		}
+ 
++		// A pair built for the previous color state is still applied for the one
++		// frame before the backend rebuilds it, as the AMD plane LUTs are.
++		virtual bool OutputLUTsReady() const override
++		{
++			return g_DRM.pending.output_degamma && g_DRM.pending.output_lut3d;
++		}
++
++		virtual bool SupportsOutputLUTs() const override
++		{
++			// The kernel exposes DPU_3D_LUT only where the DSPP LUT blocks are driven.
++			return cv_drm_output_luts && !g_bForceDisableColorMgmt && !drm_supports_color_mgmt( &g_DRM ) &&
++				!g_DRM.bPlaneLuts &&
++				g_DRM.pCRTC && g_DRM.pCRTC->GetProperties().DEGAMMA_LUT.has_value() &&
++				g_DRM.pCRTC->GetProperties().DPU_3D_LUT.has_value();
++		}
++
+ 		int Commit( const FrameInfo_t *pFrameInfo )
+ 		{
+ 			drm_t *drm = &g_DRM;
+diff --git a/src/Backends/Ktr2KmsBackend.cpp b/src/Backends/Ktr2KmsBackend.cpp
+new file mode 100644
+index 0000000..017c57c
+--- /dev/null
++++ b/src/Backends/Ktr2KmsBackend.cpp
+@@ -0,0 +1,1088 @@
++// Direct /dev/dri/card0 KMS + DMA-BUF PRIME scanout backend for MT6878 (KT-R2 Q10).
++// Bypasses Weston nesting and CPU pixman copies without requiring a DRM render node
++// or libseat/libinput, and serves /run/ktr2/weston-pm.sock for synchronous DPMS sleep/wake.
++
++#include "backend.h"
++#include "rendervulkan.hpp"
++#include "wlserver.hpp"
++#include "steamcompmgr.hpp"
++#include "vblankmanager.hpp"
++#include "refresh_rate.h"
++#include "log.hpp"
++#include "main.hpp"
++#include "drm_include.h"
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstring>
++#include <errno.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <mutex>
++#include <poll.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++#include <thread>
++#include <unistd.h>
++#include <vector>
++
++extern int g_nPreferredOutputWidth;
++extern int g_nPreferredOutputHeight;
++extern uint32_t g_uOutputRotation;
++extern GamescopePanelOrientation g_DesiredInternalOrientation;
++
++static LogScope ktr2kms_log( "ktr2kms" );
++
++namespace gamescope
++{
++    static constexpr const char *k_szPmSockPath = "/run/ktr2/weston-pm.sock";
++
++    static void WriteAll( int fd, const char *s )
++    {
++        size_t len = strlen( s );
++        while ( len > 0 )
++        {
++            ssize_t n = write( fd, s, len );
++            if ( n <= 0 )
++                break;
++            s += n;
++            len -= (size_t)n;
++        }
++    }
++
++    static bool RecvHandoffFds( const char *pszSockPath, int *pDrmFd, int *pPmListenFd )
++    {
++        *pDrmFd = -1;
++        *pPmListenFd = -1;
++
++        int sfd = socket( AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0 );
++        if ( sfd < 0 )
++        {
++            ktr2kms_log.errorf_errno( "handoff socket() failed" );
++            return false;
++        }
++
++        struct sockaddr_un addr{};
++        addr.sun_family = AF_UNIX;
++        snprintf( addr.sun_path, sizeof( addr.sun_path ), "%s", pszSockPath );
++
++        if ( connect( sfd, reinterpret_cast<struct sockaddr *>( &addr ), sizeof( addr ) ) < 0 )
++        {
++            ktr2kms_log.errorf_errno( "handoff connect(%s) failed", pszSockPath );
++            close( sfd );
++            return false;
++        }
++
++        char dummy = 0;
++        struct iovec iov = { .iov_base = &dummy, .iov_len = 1 };
++        union {
++            char buf[ CMSG_SPACE( sizeof( int ) * 2 ) ];
++            struct cmsghdr align;
++        } u{};
++        struct msghdr msg{};
++        msg.msg_iov = &iov;
++        msg.msg_iovlen = 1;
++        msg.msg_control = u.buf;
++        msg.msg_controllen = sizeof( u.buf );
++
++        ssize_t n = recvmsg( sfd, &msg, MSG_CMSG_CLOEXEC );
++        close( sfd );
++        if ( n <= 0 )
++        {
++            ktr2kms_log.errorf_errno( "handoff recvmsg failed (n=%zd)", n );
++            return false;
++        }
++
++        for ( struct cmsghdr *cmsg = CMSG_FIRSTHDR( &msg ); cmsg; cmsg = CMSG_NXTHDR( &msg, cmsg ) )
++        {
++            if ( cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS )
++            {
++                size_t nFds = ( cmsg->cmsg_len - CMSG_LEN( 0 ) ) / sizeof( int );
++                int *pFds = reinterpret_cast<int *>( CMSG_DATA( cmsg ) );
++                if ( nFds >= 1 )
++                    *pDrmFd = pFds[0];
++                if ( nFds >= 2 )
++                    *pPmListenFd = pFds[1];
++                break;
++            }
++        }
++
++        return *pDrmFd >= 0;
++    }
++
++    static uint32_t FindPropId( int fd, uint32_t objId, uint32_t objType, const char *name, uint64_t *pVal = nullptr )
++    {
++        drmModeObjectPropertiesPtr props = drmModeObjectGetProperties( fd, objId, objType );
++        if ( !props )
++            return 0;
++
++        uint32_t found = 0;
++        for ( uint32_t i = 0; i < props->count_props; i++ )
++        {
++            drmModePropertyPtr prop = drmModeGetProperty( fd, props->props[i] );
++            if ( !prop )
++                continue;
++            if ( strcmp( prop->name, name ) == 0 )
++            {
++                found = prop->prop_id;
++                if ( pVal )
++                    *pVal = props->prop_values[i];
++                drmModeFreeProperty( prop );
++                break;
++            }
++            drmModeFreeProperty( prop );
++        }
++        drmModeFreeObjectProperties( props );
++        return found;
++    }
++
++    class CKtr2KmsFb final : public CBaseBackendFb
++    {
++    public:
++        CKtr2KmsFb( int nDrmFd, uint32_t uFbId )
++            : m_nDrmFd( nDrmFd )
++            , m_uFbId( uFbId )
++        {
++        }
++
++        virtual ~CKtr2KmsFb()
++        {
++            if ( m_uFbId != 0 && m_nDrmFd >= 0 )
++            {
++                drmModeRmFB( m_nDrmFd, m_uFbId );
++                m_uFbId = 0;
++            }
++        }
++
++        uint32_t GetFbId() const { return m_uFbId; }
++
++    private:
++        int m_nDrmFd = -1;
++        uint32_t m_uFbId = 0;
++    };
++
++    class CKtr2KmsBackend;
++
++    class CKtr2KmsConnector final : public CBaseBackendConnector
++    {
++    public:
++        CKtr2KmsConnector( CKtr2KmsBackend *pBackend )
++            : m_pBackend( pBackend )
++        {
++        }
++
++        virtual ~CKtr2KmsConnector() = default;
++
++        void Configure( const std::string &name, GamescopePanelOrientation eOrientation, uint32_t uLogicalW, uint32_t uLogicalH, uint32_t uRefreshmHz )
++        {
++            m_sName = name;
++            m_eOrientation = eOrientation;
++            m_Modes.clear();
++            m_Modes.push_back( BackendMode{
++                .uWidth = uLogicalW,
++                .uHeight = uLogicalH,
++                .uRefresh = uRefreshmHz,
++            } );
++        }
++
++        virtual gamescope::GamescopeScreenType GetScreenType() const override
++        {
++            return GAMESCOPE_SCREEN_TYPE_INTERNAL;
++        }
++        virtual GamescopePanelOrientation GetCurrentOrientation() const override
++        {
++            return m_eOrientation;
++        }
++        virtual bool SupportsHDR() const override { return false; }
++        virtual bool IsHDRActive() const override { return false; }
++        virtual const BackendConnectorHDRInfo &GetHDRInfo() const override { return m_HDRInfo; }
++        virtual bool IsVRRActive() const override { return false; }
++        virtual std::span<const BackendMode> GetModes() const override { return m_Modes; }
++        virtual bool SupportsVRR() const override { return false; }
++        virtual std::span<const uint8_t> GetRawEDID() const override { return {}; }
++        virtual std::span<const uint32_t> GetValidDynamicRefreshRates() const override { return {}; }
++
++        virtual void GetNativeColorimetry(
++            bool bHDR10,
++            displaycolorimetry_t *displayColorimetry, EOTF *displayEOTF,
++            displaycolorimetry_t *outputEncodingColorimetry, EOTF *outputEncodingEOTF ) const override
++        {
++            (void)bHDR10;
++            *displayColorimetry = displaycolorimetry_709;
++            *displayEOTF = EOTF_Gamma22;
++            *outputEncodingColorimetry = displaycolorimetry_709;
++            *outputEncodingEOTF = EOTF_Gamma22;
++        }
++
++        virtual const char *GetName() const override { return m_sName.c_str(); }
++        virtual const char *GetMake() const override { return "KT-R2"; }
++        virtual const char *GetModel() const override { return "Q10-DSI"; }
++
++        virtual int Present( const FrameInfo_t *pFrameInfo, bool bAsync ) override;
++
++    private:
++        CKtr2KmsBackend *m_pBackend = nullptr;
++        std::string m_sName = "DSI-1";
++        GamescopePanelOrientation m_eOrientation = GAMESCOPE_PANEL_ORIENTATION_270;
++        std::vector<BackendMode> m_Modes;
++        BackendConnectorHDRInfo m_HDRInfo{};
++    };
++
++    class CKtr2KmsBackend final : public CBaseBackend
++    {
++    public:
++        CKtr2KmsBackend()
++            : m_Connector( this )
++        {
++        }
++
++        virtual ~CKtr2KmsBackend()
++        {
++            m_bRunning.store( false );
++            m_FlipCv.notify_all();
++
++            if ( m_nEventWakePipe[1] >= 0 )
++            {
++                char b = 1;
++                if ( write( m_nEventWakePipe[1], &b, 1 ) < 0 ) {}
++            }
++            if ( m_nPmWakePipe[1] >= 0 )
++            {
++                char b = 1;
++                if ( write( m_nPmWakePipe[1], &b, 1 ) < 0 ) {}
++            }
++            if ( m_EventThread.joinable() )
++                m_EventThread.join();
++            if ( m_PmThread.joinable() )
++                m_PmThread.join();
++
++            m_pPendingTex = nullptr;
++            m_pCurrentTex = nullptr;
++
++            if ( m_uModeBlobId != 0 && m_nDrmFd >= 0 )
++                drmModeDestroyPropertyBlob( m_nDrmFd, m_uModeBlobId );
++            if ( m_nPmListenFd >= 0 )
++                close( m_nPmListenFd );
++            if ( m_nDrmFd >= 0 )
++                close( m_nDrmFd );
++            for ( int i = 0; i < 2; i++ )
++            {
++                if ( m_nEventWakePipe[i] >= 0 ) close( m_nEventWakePipe[i] );
++                if ( m_nPmWakePipe[i] >= 0 ) close( m_nPmWakePipe[i] );
++            }
++        }
++
++        virtual bool Init() override
++        {
++            const char *pszHandoff = getenv( "KTR2_KMS_HANDOFF_SOCK" );
++            const char *pszMasterFd = getenv( "KTR2_DRM_MASTER_FD" );
++            const char *pszPmFd = getenv( "KTR2_PM_LISTEN_FD" );
++
++            if ( pszHandoff && pszHandoff[0] != '\0' )
++            {
++                if ( !RecvHandoffFds( pszHandoff, &m_nDrmFd, &m_nPmListenFd ) )
++                {
++                    ktr2kms_log.errorf( "Failed to receive KMS fds from %s", pszHandoff );
++                    return false;
++                }
++            }
++            else if ( pszMasterFd && pszMasterFd[0] != '\0' )
++            {
++                m_nDrmFd = atoi( pszMasterFd );
++                if ( pszPmFd && pszPmFd[0] != '\0' )
++                    m_nPmListenFd = atoi( pszPmFd );
++            }
++            else
++            {
++                m_nDrmFd = open( "/dev/dri/card0", O_RDWR | O_CLOEXEC );
++                if ( m_nDrmFd < 0 )
++                {
++                    ktr2kms_log.errorf_errno( "Failed to open /dev/dri/card0" );
++                    return false;
++                }
++            }
++
++            if ( drmSetClientCap( m_nDrmFd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1 ) != 0 )
++            {
++                ktr2kms_log.errorf_errno( "DRM_CLIENT_CAP_UNIVERSAL_PLANES failed" );
++                return false;
++            }
++            if ( drmSetClientCap( m_nDrmFd, DRM_CLIENT_CAP_ATOMIC, 1 ) != 0 )
++            {
++                ktr2kms_log.errorf_errno( "DRM_CLIENT_CAP_ATOMIC failed" );
++                return false;
++            }
++
++            if ( !DiscoverPipeline() )
++                return false;
++
++            if ( drmModeCreatePropertyBlob( m_nDrmFd, &m_Mode, sizeof( m_Mode ), &m_uModeBlobId ) != 0 )
++            {
++                ktr2kms_log.errorf_errno( "drmModeCreatePropertyBlob(mode) failed" );
++                return false;
++            }
++
++            GamescopePanelOrientation eOrientation = GAMESCOPE_PANEL_ORIENTATION_0;
++            if ( g_DesiredInternalOrientation != GAMESCOPE_PANEL_ORIENTATION_AUTO )
++                eOrientation = g_DesiredInternalOrientation;
++            else if ( m_Mode.hdisplay < m_Mode.vdisplay )
++                eOrientation = GAMESCOPE_PANEL_ORIENTATION_270;
++
++            switch ( eOrientation )
++            {
++                case GAMESCOPE_PANEL_ORIENTATION_90:  g_uOutputRotation = 1u; break;
++                case GAMESCOPE_PANEL_ORIENTATION_180: g_uOutputRotation = 2u; break;
++                case GAMESCOPE_PANEL_ORIENTATION_270: g_uOutputRotation = 3u; break;
++                default:                              g_uOutputRotation = 0u; break;
++            }
++
++            uint32_t uLogicalW = m_Mode.hdisplay;
++            uint32_t uLogicalH = m_Mode.vdisplay;
++            if ( g_uOutputRotation & 1u )
++                std::swap( uLogicalW, uLogicalH );
++
++            g_nOutputWidth = ( g_nPreferredOutputWidth > 0 ) ? g_nPreferredOutputWidth : (int)uLogicalW;
++            g_nOutputHeight = ( g_nPreferredOutputHeight > 0 ) ? g_nPreferredOutputHeight : (int)uLogicalH;
++
++            uint32_t uRefreshmHz = 60000;
++            if ( m_Mode.htotal > 0 && m_Mode.vtotal > 0 && m_Mode.clock > 0 )
++            {
++                uint64_t calc = ( (uint64_t)m_Mode.clock * 1000000ULL ) / ( (uint64_t)m_Mode.htotal * (uint64_t)m_Mode.vtotal );
++                if ( calc >= 24000 && calc <= 240000 )
++                    uRefreshmHz = (uint32_t)calc;
++            }
++            else if ( m_Mode.vrefresh > 0 )
++            {
++                uRefreshmHz = ConvertHztomHz( m_Mode.vrefresh );
++            }
++            g_nOutputRefresh = (int)uRefreshmHz;
++
++            m_Connector.Configure( m_sConnName, eOrientation, (uint32_t)g_nOutputWidth, (uint32_t)g_nOutputHeight, uRefreshmHz );
++
++            if ( !vulkan_init( vulkan_get_instance(), VK_NULL_HANDLE ) )
++            {
++                ktr2kms_log.errorf( "vulkan_init failed" );
++                return false;
++            }
++
++            if ( !wlsession_init() )
++            {
++                ktr2kms_log.errorf( "wlsession_init failed" );
++                return false;
++            }
++
++            if ( m_nPmListenFd < 0 && geteuid() == 0 )
++            {
++                SetupDirectPmSocket();
++            }
++
++            if ( pipe2( m_nEventWakePipe, O_CLOEXEC | O_NONBLOCK ) != 0 )
++            {
++                ktr2kms_log.errorf_errno( "pipe2(event) failed" );
++                return false;
++            }
++            if ( pipe2( m_nPmWakePipe, O_CLOEXEC | O_NONBLOCK ) != 0 )
++            {
++                ktr2kms_log.errorf_errno( "pipe2(pm) failed" );
++                return false;
++            }
++
++            m_bRunning.store( true );
++            m_EventThread = std::thread( [this]() { DrmEventThreadMain(); } );
++            if ( m_nPmListenFd >= 0 )
++                m_PmThread = std::thread( [this]() { PmThreadMain(); } );
++
++            ktr2kms_log.infof(
++                "Direct KMS ready: fd=%d conn=%u(%s) crtc=%u plane=%u phys=%ux%u@%umHz logical=%dx%d rot=%u pm_fd=%d",
++                m_nDrmFd, m_uConnId, m_sConnName.c_str(), m_uCrtcId, m_uPlaneId,
++                m_Mode.hdisplay, m_Mode.vdisplay, uRefreshmHz,
++                g_nOutputWidth, g_nOutputHeight, g_uOutputRotation, m_nPmListenFd );
++            return true;
++        }
++
++        virtual bool PostInit() override { return true; }
++
++        virtual std::span<const char *const> GetInstanceExtensions() const override { return {}; }
++        virtual std::span<const char *const> GetDeviceExtensions( VkPhysicalDevice ) const override { return {}; }
++        virtual VkImageLayout GetPresentLayout() const override { return VK_IMAGE_LAYOUT_GENERAL; }
++
++        virtual void GetPreferredOutputFormat( uint32_t *pPrimaryPlaneFormat, uint32_t *pOverlayPlaneFormat ) const override
++        {
++            *pPrimaryPlaneFormat = DRM_FORMAT_XRGB8888;
++            *pOverlayPlaneFormat = DRM_FORMAT_ARGB8888;
++        }
++
++        virtual bool ValidPhysicalDevice( VkPhysicalDevice ) const override { return true; }
++        virtual void DirtyState( bool, bool ) override {}
++        virtual bool PollState() override { return false; }
++
++        virtual std::shared_ptr<BackendBlob> CreateBackendBlob( const std::type_info &, std::span<const uint8_t> data ) override
++        {
++            return std::make_shared<BackendBlob>( data );
++        }
++
++        virtual OwningRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override
++        {
++            if ( !pDmaBuf || m_nDrmFd < 0 )
++                return nullptr;
++
++            // Only import our physical panel-sized linear scanout buffers; client
++            // surfaces and cursors are always composited by Vulkan onto outputImages.
++            if ( (uint32_t)pDmaBuf->width != m_Mode.hdisplay ||
++                 (uint32_t)pDmaBuf->height != m_Mode.vdisplay ||
++                 pDmaBuf->modifier != DRM_FORMAT_MOD_LINEAR )
++            {
++                return nullptr;
++            }
++
++            uint32_t handles[4] = { 0 };
++            uint64_t modifiers[4] = { 0 };
++            uint32_t fbId = 0;
++            OwningRc<IBackendFb> pFb;
++
++            for ( int i = 0; i < pDmaBuf->n_planes; i++ )
++            {
++                if ( drmPrimeFDToHandle( m_nDrmFd, pDmaBuf->fd[i], &handles[i] ) != 0 )
++                {
++                    ktr2kms_log.errorf_errno( "drmPrimeFDToHandle failed (plane %d fd=%d)", i, pDmaBuf->fd[i] );
++                    goto out;
++                }
++                modifiers[i] = pDmaBuf->modifier;
++            }
++
++            if ( pDmaBuf->modifier != DRM_FORMAT_MOD_INVALID )
++            {
++                if ( drmModeAddFB2WithModifiers( m_nDrmFd, pDmaBuf->width, pDmaBuf->height,
++                                                 pDmaBuf->format, handles, pDmaBuf->stride,
++                                                 pDmaBuf->offset, modifiers, &fbId,
++                                                 DRM_MODE_FB_MODIFIERS ) != 0 )
++                {
++                    ktr2kms_log.errorf_errno( "drmModeAddFB2WithModifiers failed (fmt=0x%x mod=0x%" PRIx64 " %dx%d stride=%u)",
++                                              pDmaBuf->format, pDmaBuf->modifier,
++                                              pDmaBuf->width, pDmaBuf->height, pDmaBuf->stride[0] );
++                    goto out;
++                }
++            }
++            else
++            {
++                if ( drmModeAddFB2( m_nDrmFd, pDmaBuf->width, pDmaBuf->height,
++                                    pDmaBuf->format, handles, pDmaBuf->stride,
++                                    pDmaBuf->offset, &fbId, 0 ) != 0 )
++                {
++                    ktr2kms_log.errorf_errno( "drmModeAddFB2 failed (fmt=0x%x %dx%d stride=%u)",
++                                              pDmaBuf->format, pDmaBuf->width, pDmaBuf->height, pDmaBuf->stride[0] );
++                    goto out;
++                }
++            }
++
++            ktr2kms_log.infof( "Imported DMA-BUF -> DRM fb_id=%u (%dx%d fmt=0x%x stride=%u mod=0x%" PRIx64 ")",
++                               fbId, pDmaBuf->width, pDmaBuf->height, pDmaBuf->format,
++                               pDmaBuf->stride[0], pDmaBuf->modifier );
++            pFb = new CKtr2KmsFb( m_nDrmFd, fbId );
++
++        out:
++            for ( int i = 0; i < pDmaBuf->n_planes; i++ )
++            {
++                if ( handles[i] == 0 )
++                    continue;
++                bool dupHandle = false;
++                for ( int j = 0; j < i; j++ )
++                {
++                    if ( handles[i] == handles[j] )
++                        dupHandle = true;
++                }
++                if ( !dupHandle )
++                {
++                    struct drm_gem_close gc{ .handle = handles[i] };
++                    drmIoctl( m_nDrmFd, DRM_IOCTL_GEM_CLOSE, &gc );
++                }
++            }
++            return pFb;
++        }
++
++        // Return false so vulkan_init_format keeps all PanVK modifiers (including AFBC)
++        // for client games while outputImages explicitly force linear scanout.
++        virtual bool UsesModifiers() const override { return false; }
++        virtual std::span<const uint64_t> GetSupportedModifiers( uint32_t ) const override { return {}; }
++
++        virtual IBackendConnector *GetCurrentConnector() override { return &m_Connector; }
++        virtual IBackendConnector *GetConnector( GamescopeScreenType eScreenType ) override
++        {
++            if ( eScreenType == GAMESCOPE_SCREEN_TYPE_INTERNAL )
++                return &m_Connector;
++            return nullptr;
++        }
++
++        virtual bool SupportsPlaneHardwareCursor() const override { return false; }
++        virtual bool SupportsTearing() const override { return false; }
++        virtual bool UsesVulkanSwapchain() const override { return false; }
++        virtual bool IsSessionBased() const override { return false; }
++        virtual bool SupportsExplicitSync() const override { return false; }
++        virtual bool IsPaused() const override { return m_bPaused.load(); }
++        virtual bool IsVisible() const override { return !m_bPaused.load(); }
++        virtual glm::uvec2 CursorSurfaceSize( glm::uvec2 uvecSize ) const override { return uvecSize; }
++
++        int PresentFrame( const FrameInfo_t *pFrameInfo, bool bAsync )
++        {
++            (void)bAsync;
++            if ( m_bPaused.load() )
++                return 0;
++            if ( !pFrameInfo || pFrameInfo->layers.count() == 0 )
++                return 0;
++
++            GetVBlankTimer().UpdateWasCompositing( true );
++
++            const bool bReuseLastComposite =
++                pFrameInfo->bRepeatFrame &&
++                m_bWasCompositing &&
++                vulkan_get_last_output_image( false, false ) != nullptr;
++
++            if ( !bReuseLastComposite )
++            {
++                FrameInfo_t compositeFrameInfo = *pFrameInfo;
++                std::optional<uint64_t> oSeq = vulkan_composite( &compositeFrameInfo, nullptr, false );
++                if ( !oSeq )
++                {
++                    ktr2kms_log.errorf( "vulkan_composite failed" );
++                    return -EINVAL;
++                }
++                vulkan_wait( *oSeq, true );
++                m_bWasCompositing = true;
++            }
++
++            Rc<CVulkanTexture> pOutTex = vulkan_get_last_output_image( false, false );
++            CKtr2KmsFb *pFb = static_cast<CKtr2KmsFb *>(
++                ( pOutTex && pOutTex->GetBackendFb() ) ? pOutTex->GetBackendFb()->EnsureImported() : nullptr );
++            if ( !pFb || pFb->GetFbId() == 0 )
++            {
++                ktr2kms_log.errorf( "Output texture has no imported DRM FB" );
++                return -EINVAL;
++            }
++
++            uint32_t uFbId = pFb->GetFbId();
++
++            std::unique_lock<std::mutex> lock( m_DrmMutex );
++            if ( m_bPaused.load() )
++                return 0;
++
++            // Ensure any prior in-flight page flip has completed before submitting next.
++            if ( m_bFlipPending )
++            {
++                m_FlipCv.wait_for( lock, std::chrono::milliseconds( 150 ), [this]() {
++                    return !m_bFlipPending || m_bPaused.load() || !m_bRunning.load();
++                } );
++                if ( m_bPaused.load() || !m_bRunning.load() )
++                    return 0;
++            }
++
++            if ( !m_bModesetDone )
++            {
++                int rc = CommitModesetLocked( uFbId );
++                if ( rc != 0 )
++                {
++                    ktr2kms_log.errorf( "Initial modeset commit failed: %s", strerror( -rc ) );
++                    return rc;
++                }
++                m_bModesetDone = true;
++                m_pCurrentTex = pOutTex;
++                m_Connector.PresentationFeedback().m_uQueuedPresents++;
++                m_Connector.PresentationFeedback().m_uCompletedPresents++;
++                GetVBlankTimer().MarkVBlank( get_time_in_nanos(), true );
++                return 0;
++            }
++
++            drmModeAtomicReqPtr req = drmModeAtomicAlloc();
++            if ( !req )
++                return -ENOMEM;
++
++            drmModeAtomicAddProperty( req, m_uPlaneId, m_uPropPlaneFbId, uFbId );
++            drmModeAtomicAddProperty( req, m_uPlaneId, m_uPropPlaneCrtcId, m_uCrtcId );
++
++            m_bFlipPending = true;
++            m_pPendingTex = pOutTex;
++            m_Connector.PresentationFeedback().m_uQueuedPresents++;
++
++            int rc = drmModeAtomicCommit( m_nDrmFd, req, DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, this );
++            drmModeAtomicFree( req );
++
++            if ( rc != 0 )
++            {
++                int err = errno ? -errno : rc;
++                m_bFlipPending = false;
++                m_pPendingTex = nullptr;
++                m_Connector.PresentationFeedback().m_uQueuedPresents--;
++
++                if ( err == -EBUSY )
++                    return err;
++
++                ktr2kms_log.errorf( "Atomic page flip failed (%s); forcing modeset retry", strerror( -err ) );
++                int mrc = CommitModesetLocked( uFbId );
++                if ( mrc == 0 )
++                {
++                    m_bModesetDone = true;
++                    m_pCurrentTex = pOutTex;
++                    GetVBlankTimer().MarkVBlank( get_time_in_nanos(), true );
++                }
++                return mrc;
++            }
++
++            GetVBlankTimer().UpdateLastDrawTime( get_time_in_nanos() - g_SteamCompMgrVBlankTime.ulWakeupTime );
++
++            // Wait for VBlank flip completion so CVBlankTimer phase-locks to physical DSI scanout
++            // and previous buffer is released cleanly.
++            bool ok = m_FlipCv.wait_for( lock, std::chrono::milliseconds( 200 ), [this]() {
++                return !m_bFlipPending || m_bPaused.load() || !m_bRunning.load();
++            } );
++            if ( !ok && m_bFlipPending )
++            {
++                ktr2kms_log.warnf( "Timed out waiting for page flip event; advancing state" );
++                m_pCurrentTex = m_pPendingTex;
++                m_pPendingTex = nullptr;
++                m_bFlipPending = false;
++            }
++
++            return 0;
++        }
++
++        void OnPageFlipComplete( unsigned int tv_sec, unsigned int tv_usec )
++        {
++            uint64_t vblankNs = ( tv_sec != 0 )
++                ? ( (uint64_t)tv_sec * 1000000000ULL + (uint64_t)tv_usec * 1000ULL )
++                : get_time_in_nanos();
++
++            GetVBlankTimer().MarkVBlank( vblankNs, true );
++
++            {
++                std::lock_guard<std::mutex> lock( m_DrmMutex );
++                if ( m_pPendingTex )
++                {
++                    m_pCurrentTex = m_pPendingTex;
++                    m_pPendingTex = nullptr;
++                }
++                m_bFlipPending = false;
++            }
++            m_Connector.PresentationFeedback().m_uCompletedPresents++;
++            m_FlipCv.notify_all();
++        }
++
++    protected:
++        virtual void OnBackendBlobDestroyed( BackendBlob * ) override {}
++
++    private:
++        bool DiscoverPipeline()
++        {
++            drmModeResPtr res = drmModeGetResources( m_nDrmFd );
++            if ( !res )
++            {
++                ktr2kms_log.errorf_errno( "drmModeGetResources failed" );
++                return false;
++            }
++
++            int crtcIndex = -1;
++            for ( int i = 0; i < res->count_connectors; i++ )
++            {
++                drmModeConnectorPtr conn = drmModeGetConnector( m_nDrmFd, res->connectors[i] );
++                if ( !conn )
++                    continue;
++                if ( conn->connection != DRM_MODE_CONNECTED || conn->count_modes == 0 )
++                {
++                    drmModeFreeConnector( conn );
++                    continue;
++                }
++
++                // Prefer preferred mode, else first mode
++                int modeIdx = 0;
++                for ( int m = 0; m < conn->count_modes; m++ )
++                {
++                    if ( conn->modes[m].type & DRM_MODE_TYPE_PREFERRED )
++                    {
++                        modeIdx = m;
++                        break;
++                    }
++                }
++
++                uint32_t encId = conn->encoder_id ? conn->encoder_id : ( conn->count_encoders > 0 ? conn->encoders[0] : 0 );
++                uint32_t crtcId = 0;
++                if ( encId )
++                {
++                    drmModeEncoderPtr enc = drmModeGetEncoder( m_nDrmFd, encId );
++                    if ( enc )
++                    {
++                        crtcId = enc->crtc_id;
++                        if ( !crtcId )
++                        {
++                            for ( int c = 0; c < res->count_crtcs && c < 32; c++ )
++                            {
++                                if ( enc->possible_crtcs & ( 1u << c ) )
++                                {
++                                    crtcId = res->crtcs[c];
++                                    break;
++                                }
++                            }
++                        }
++                        drmModeFreeEncoder( enc );
++                    }
++                }
++
++                for ( int c = 0; c < res->count_crtcs; c++ )
++                {
++                    if ( res->crtcs[c] == crtcId )
++                    {
++                        crtcIndex = c;
++                        break;
++                    }
++                }
++
++                if ( crtcId != 0 && crtcIndex >= 0 )
++                {
++                    m_uConnId = conn->connector_id;
++                    m_uCrtcId = crtcId;
++                    m_Mode = conn->modes[modeIdx];
++                    char cname[64];
++                    snprintf( cname, sizeof( cname ), "DSI-%u", conn->connector_type_id );
++                    m_sConnName = cname;
++                    drmModeFreeConnector( conn );
++                    break;
++                }
++                drmModeFreeConnector( conn );
++            }
++            drmModeFreeResources( res );
++
++            if ( m_uConnId == 0 || m_uCrtcId == 0 || crtcIndex < 0 )
++            {
++                ktr2kms_log.errorf( "No connected DRM connector/CRTC found" );
++                return false;
++            }
++
++            drmModePlaneResPtr pres = drmModeGetPlaneResources( m_nDrmFd );
++            if ( !pres )
++            {
++                ktr2kms_log.errorf_errno( "drmModeGetPlaneResources failed" );
++                return false;
++            }
++            for ( uint32_t i = 0; i < pres->count_planes; i++ )
++            {
++                drmModePlanePtr pl = drmModeGetPlane( m_nDrmFd, pres->planes[i] );
++                if ( !pl )
++                    continue;
++                if ( pl->possible_crtcs & ( 1u << crtcIndex ) )
++                {
++                    uint64_t ptype = 0;
++                    if ( FindPropId( m_nDrmFd, pl->plane_id, DRM_MODE_OBJECT_PLANE, "type", &ptype ) &&
++                         ptype == DRM_PLANE_TYPE_PRIMARY )
++                    {
++                        m_uPlaneId = pl->plane_id;
++                        drmModeFreePlane( pl );
++                        break;
++                    }
++                }
++                drmModeFreePlane( pl );
++            }
++            drmModeFreePlaneResources( pres );
++
++            if ( m_uPlaneId == 0 )
++            {
++                ktr2kms_log.errorf( "No PRIMARY DRM plane found for crtc %u", m_uCrtcId );
++                return false;
++            }
++
++            m_uPropConnCrtcId = FindPropId( m_nDrmFd, m_uConnId, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID" );
++            m_uPropCrtcActive = FindPropId( m_nDrmFd, m_uCrtcId, DRM_MODE_OBJECT_CRTC, "ACTIVE" );
++            m_uPropCrtcModeId = FindPropId( m_nDrmFd, m_uCrtcId, DRM_MODE_OBJECT_CRTC, "MODE_ID" );
++            m_uPropPlaneFbId   = FindPropId( m_nDrmFd, m_uPlaneId, DRM_MODE_OBJECT_PLANE, "FB_ID" );
++            m_uPropPlaneCrtcId = FindPropId( m_nDrmFd, m_uPlaneId, DRM_MODE_OBJECT_PLANE, "CRTC_ID" );
++            m_uPropPlaneSrcX   = FindPropId( m_nDrmFd, m_uPlaneId, DRM_MODE_OBJECT_PLANE, "SRC_X" );
++            m_uPropPlaneSrcY   = FindPropId( m_nDrmFd, m_uPlaneId, DRM_MODE_OBJECT_PLANE, "SRC_Y" );
++            m_uPropPlaneSrcW   = FindPropId( m_nDrmFd, m_uPlaneId, DRM_MODE_OBJECT_PLANE, "SRC_W" );
++            m_uPropPlaneSrcH   = FindPropId( m_nDrmFd, m_uPlaneId, DRM_MODE_OBJECT_PLANE, "SRC_H" );
++            m_uPropPlaneCrtcX  = FindPropId( m_nDrmFd, m_uPlaneId, DRM_MODE_OBJECT_PLANE, "CRTC_X" );
++            m_uPropPlaneCrtcY  = FindPropId( m_nDrmFd, m_uPlaneId, DRM_MODE_OBJECT_PLANE, "CRTC_Y" );
++            m_uPropPlaneCrtcW  = FindPropId( m_nDrmFd, m_uPlaneId, DRM_MODE_OBJECT_PLANE, "CRTC_W" );
++            m_uPropPlaneCrtcH  = FindPropId( m_nDrmFd, m_uPlaneId, DRM_MODE_OBJECT_PLANE, "CRTC_H" );
++
++            if ( !m_uPropConnCrtcId || !m_uPropCrtcActive || !m_uPropCrtcModeId ||
++                 !m_uPropPlaneFbId || !m_uPropPlaneCrtcId )
++            {
++                ktr2kms_log.errorf( "Missing required atomic DRM properties" );
++                return false;
++            }
++            return true;
++        }
++
++        int CommitModesetLocked( uint32_t uFbId )
++        {
++            drmModeAtomicReqPtr req = drmModeAtomicAlloc();
++            if ( !req )
++                return -ENOMEM;
++
++            drmModeAtomicAddProperty( req, m_uConnId, m_uPropConnCrtcId, m_uCrtcId );
++            drmModeAtomicAddProperty( req, m_uCrtcId, m_uPropCrtcModeId, m_uModeBlobId );
++            drmModeAtomicAddProperty( req, m_uCrtcId, m_uPropCrtcActive, 1 );
++
++            drmModeAtomicAddProperty( req, m_uPlaneId, m_uPropPlaneCrtcId, m_uCrtcId );
++            drmModeAtomicAddProperty( req, m_uPlaneId, m_uPropPlaneFbId, uFbId );
++            drmModeAtomicAddProperty( req, m_uPlaneId, m_uPropPlaneSrcX, 0 );
++            drmModeAtomicAddProperty( req, m_uPlaneId, m_uPropPlaneSrcY, 0 );
++            drmModeAtomicAddProperty( req, m_uPlaneId, m_uPropPlaneSrcW, (uint64_t)m_Mode.hdisplay << 16 );
++            drmModeAtomicAddProperty( req, m_uPlaneId, m_uPropPlaneSrcH, (uint64_t)m_Mode.vdisplay << 16 );
++            drmModeAtomicAddProperty( req, m_uPlaneId, m_uPropPlaneCrtcX, 0 );
++            drmModeAtomicAddProperty( req, m_uPlaneId, m_uPropPlaneCrtcY, 0 );
++            drmModeAtomicAddProperty( req, m_uPlaneId, m_uPropPlaneCrtcW, m_Mode.hdisplay );
++            drmModeAtomicAddProperty( req, m_uPlaneId, m_uPropPlaneCrtcH, m_Mode.vdisplay );
++
++            int rc = drmModeAtomicCommit( m_nDrmFd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr );
++            int err = ( rc != 0 ) ? ( errno ? -errno : rc ) : 0;
++            drmModeAtomicFree( req );
++            return err;
++        }
++
++        int HandlePmSleep()
++        {
++            ktr2kms_log.infof( "PM sleep -> disabling CRTC %u", m_uCrtcId );
++            m_bPaused.store( true );
++            m_FlipCv.notify_all();
++
++            std::unique_lock<std::mutex> lock( m_DrmMutex );
++            if ( m_bFlipPending )
++            {
++                m_FlipCv.wait_for( lock, std::chrono::milliseconds( 150 ), [this]() {
++                    return !m_bFlipPending || !m_bRunning.load();
++                } );
++            }
++
++            drmModeAtomicReqPtr req = drmModeAtomicAlloc();
++            if ( !req )
++                return -ENOMEM;
++
++            drmModeAtomicAddProperty( req, m_uPlaneId, m_uPropPlaneFbId, 0 );
++            drmModeAtomicAddProperty( req, m_uPlaneId, m_uPropPlaneCrtcId, 0 );
++            drmModeAtomicAddProperty( req, m_uCrtcId, m_uPropCrtcActive, 0 );
++            drmModeAtomicAddProperty( req, m_uCrtcId, m_uPropCrtcModeId, 0 );
++            drmModeAtomicAddProperty( req, m_uConnId, m_uPropConnCrtcId, 0 );
++
++            int rc = drmModeAtomicCommit( m_nDrmFd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr );
++            int err = ( rc != 0 ) ? ( errno ? -errno : rc ) : 0;
++            drmModeAtomicFree( req );
++
++            m_bModesetDone = false;
++            m_bFlipPending = false;
++            m_pPendingTex = nullptr;
++
++            if ( err != 0 )
++                ktr2kms_log.errorf( "PM sleep atomic disable failed: %s", strerror( -err ) );
++            return err;
++        }
++
++        int HandlePmWake()
++        {
++            ktr2kms_log.infof( "PM wake -> re-enabling CRTC %u", m_uCrtcId );
++            int err = 0;
++            {
++                std::lock_guard<std::mutex> lock( m_DrmMutex );
++                CKtr2KmsFb *pFb = static_cast<CKtr2KmsFb *>(
++                    ( m_pCurrentTex && m_pCurrentTex->GetBackendFb() ) ? m_pCurrentTex->GetBackendFb()->EnsureImported() : nullptr );
++                if ( pFb && pFb->GetFbId() != 0 )
++                {
++                    err = CommitModesetLocked( pFb->GetFbId() );
++                    if ( err == 0 )
++                    {
++                        m_bModesetDone = true;
++                        GetVBlankTimer().MarkVBlank( get_time_in_nanos(), true );
++                    }
++                    else
++                    {
++                        ktr2kms_log.errorf( "PM wake atomic modeset failed: %s", strerror( -err ) );
++                    }
++                }
++                else
++                {
++                    m_bModesetDone = false;
++                }
++                m_bPaused.store( false );
++            }
++            nudge_steamcompmgr();
++            return err;
++        }
++
++        void SetupDirectPmSocket()
++        {
++            mkdir( "/run/ktr2", 0755 );
++            unlink( k_szPmSockPath );
++            int sfd = socket( AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0 );
++            if ( sfd < 0 )
++                return;
++            struct sockaddr_un addr{};
++            addr.sun_family = AF_UNIX;
++            snprintf( addr.sun_path, sizeof( addr.sun_path ), "%s", k_szPmSockPath );
++            if ( bind( sfd, reinterpret_cast<struct sockaddr *>( &addr ), sizeof( addr ) ) < 0 )
++            {
++                close( sfd );
++                return;
++            }
++            chmod( k_szPmSockPath, 0600 );
++            if ( listen( sfd, 4 ) < 0 )
++            {
++                close( sfd );
++                unlink( k_szPmSockPath );
++                return;
++            }
++            m_nPmListenFd = sfd;
++        }
++
++        static void PageFlipHandler2( int, unsigned int, unsigned int tv_sec, unsigned int tv_usec, unsigned int, void *user_data )
++        {
++            auto *pSelf = static_cast<CKtr2KmsBackend *>( user_data );
++            if ( pSelf )
++                pSelf->OnPageFlipComplete( tv_sec, tv_usec );
++        }
++
++        void DrmEventThreadMain()
++        {
++            drmEventContext evctx{};
++            evctx.version = 3;
++            evctx.page_flip_handler2 = PageFlipHandler2;
++
++            while ( m_bRunning.load() )
++            {
++                struct pollfd fds[2] = {
++                    { .fd = m_nDrmFd,            .events = POLLIN, .revents = 0 },
++                    { .fd = m_nEventWakePipe[0], .events = POLLIN, .revents = 0 },
++                };
++                int pr = poll( fds, 2, -1 );
++                if ( pr < 0 )
++                {
++                    if ( errno == EINTR )
++                        continue;
++                    break;
++                }
++                if ( fds[1].revents & POLLIN )
++                    break;
++                if ( fds[0].revents & POLLIN )
++                    drmHandleEvent( m_nDrmFd, &evctx );
++            }
++        }
++
++        void PmThreadMain()
++        {
++            // Ensure listen fd is nonblocking
++            int fl = fcntl( m_nPmListenFd, F_GETFL, 0 );
++            if ( fl >= 0 )
++                fcntl( m_nPmListenFd, F_SETFL, fl | O_NONBLOCK );
++
++            while ( m_bRunning.load() )
++            {
++                struct pollfd fds[2] = {
++                    { .fd = m_nPmListenFd,    .events = POLLIN, .revents = 0 },
++                    { .fd = m_nPmWakePipe[0], .events = POLLIN, .revents = 0 },
++                };
++                int pr = poll( fds, 2, -1 );
++                if ( pr < 0 )
++                {
++                    if ( errno == EINTR )
++                        continue;
++                    break;
++                }
++                if ( fds[1].revents & POLLIN )
++                    break;
++                if ( !( fds[0].revents & POLLIN ) )
++                    continue;
++
++                for ( ;; )
++                {
++                    int cfd = accept4( m_nPmListenFd, nullptr, nullptr, SOCK_CLOEXEC );
++                    if ( cfd < 0 )
++                        break;
++
++                    struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
++                    setsockopt( cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof( tv ) );
++
++                    char buf[64];
++                    ssize_t n = read( cfd, buf, sizeof( buf ) - 1 );
++                    if ( n > 0 )
++                    {
++                        buf[n] = '\0';
++                        while ( n > 0 && ( buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ' ) )
++                            buf[--n] = '\0';
++
++                        if ( strcmp( buf, "sleep" ) == 0 || strcmp( buf, "offscreen" ) == 0 )
++                        {
++                            int rc = HandlePmSleep();
++                            WriteAll( cfd, rc == 0 ? "ok\n" : "err\n" );
++                        }
++                        else if ( strcmp( buf, "wake" ) == 0 )
++                        {
++                            int rc = HandlePmWake();
++                            WriteAll( cfd, rc == 0 ? "ok\n" : "err\n" );
++                        }
++                        else if ( strcmp( buf, "ping" ) == 0 )
++                        {
++                            WriteAll( cfd, "pong\n" );
++                        }
++                        else
++                        {
++                            WriteAll( cfd, "err unknown\n" );
++                        }
++                    }
++                    close( cfd );
++                }
++            }
++        }
++
++        int m_nDrmFd = -1;
++        int m_nPmListenFd = -1;
++        int m_nEventWakePipe[2] = { -1, -1 };
++        int m_nPmWakePipe[2] = { -1, -1 };
++
++        uint32_t m_uConnId = 0;
++        uint32_t m_uCrtcId = 0;
++        uint32_t m_uPlaneId = 0;
++        uint32_t m_uModeBlobId = 0;
++        drmModeModeInfo m_Mode{};
++        std::string m_sConnName = "DSI-1";
++
++        uint32_t m_uPropConnCrtcId = 0;
++        uint32_t m_uPropCrtcActive = 0;
++        uint32_t m_uPropCrtcModeId = 0;
++        uint32_t m_uPropPlaneFbId = 0;
++        uint32_t m_uPropPlaneCrtcId = 0;
++        uint32_t m_uPropPlaneSrcX = 0;
++        uint32_t m_uPropPlaneSrcY = 0;
++        uint32_t m_uPropPlaneSrcW = 0;
++        uint32_t m_uPropPlaneSrcH = 0;
++        uint32_t m_uPropPlaneCrtcX = 0;
++        uint32_t m_uPropPlaneCrtcY = 0;
++        uint32_t m_uPropPlaneCrtcW = 0;
++        uint32_t m_uPropPlaneCrtcH = 0;
++
++        CKtr2KmsConnector m_Connector;
++
++        std::mutex m_DrmMutex;
++        std::condition_variable m_FlipCv;
++        bool m_bModesetDone = false;
++        bool m_bFlipPending = false;
++        bool m_bWasCompositing = false;
++        Rc<CVulkanTexture> m_pCurrentTex;
++        Rc<CVulkanTexture> m_pPendingTex;
++
++        std::atomic<bool> m_bRunning{ false };
++        std::atomic<bool> m_bPaused{ false };
++        std::thread m_EventThread;
++        std::thread m_PmThread;
++    };
++
++    int CKtr2KmsConnector::Present( const FrameInfo_t *pFrameInfo, bool bAsync )
++    {
++        return m_pBackend->PresentFrame( pFrameInfo, bAsync );
++    }
++
++    template <>
++    bool IBackend::Set<CKtr2KmsBackend>()
++    {
++        return Set( new CKtr2KmsBackend{} );
++    }
++}
+diff --git a/src/Backends/SDLBackend.cpp b/src/Backends/SDLBackend.cpp
+index d35e218..269552f 100644
+--- a/src/Backends/SDLBackend.cpp
++++ b/src/Backends/SDLBackend.cpp
+@@ -34,6 +34,8 @@ extern bool steamMode;
+ extern bool g_bFirstFrame;
+ extern int g_nPreferredOutputWidth;
+ extern int g_nPreferredOutputHeight;
++extern uint32_t g_uOutputRotation;
++extern GamescopePanelOrientation g_DesiredInternalOrientation;
+ 
+ namespace gamescope
+ {
+@@ -255,12 +257,33 @@ namespace gamescope
+ 		if ( g_bGrabbed == true )
+ 			uSDLWindowFlags |= SDL_WINDOW_KEYBOARD_GRABBED;
+ 
++		switch ( GetCurrentOrientation() )
++		{
++			case GAMESCOPE_PANEL_ORIENTATION_90:
++				g_uOutputRotation = 1u;
++				break;
++			case GAMESCOPE_PANEL_ORIENTATION_180:
++				g_uOutputRotation = 2u;
++				break;
++			case GAMESCOPE_PANEL_ORIENTATION_270:
++				g_uOutputRotation = 3u;
++				break;
++			default:
++				g_uOutputRotation = 0u;
++				break;
++		}
++
++		int nWindowWidth = g_nOutputWidth;
++		int nWindowHeight = g_nOutputHeight;
++		if ( g_uOutputRotation & 1u )
++			std::swap( nWindowWidth, nWindowHeight );
++
+ 		m_pWindow = SDL_CreateWindow(
+ 			"gamescope",
+ 			SDL_WINDOWPOS_UNDEFINED_DISPLAY( g_nNestedDisplayIndex ),
+ 			SDL_WINDOWPOS_UNDEFINED_DISPLAY( g_nNestedDisplayIndex ),
+-			g_nOutputWidth,
+-			g_nOutputHeight,
++			nWindowWidth,
++			nWindowHeight,
+ 			uSDLWindowFlags );
+ 
+ 		if ( m_pWindow == nullptr )
+@@ -281,7 +304,9 @@ namespace gamescope
+ 	}
+ 	GamescopePanelOrientation CSDLConnector::GetCurrentOrientation() const
+ 	{
+-		return GAMESCOPE_PANEL_ORIENTATION_0;
++		return g_DesiredInternalOrientation != GAMESCOPE_PANEL_ORIENTATION_AUTO
++			? g_DesiredInternalOrientation
++			: GAMESCOPE_PANEL_ORIENTATION_0;
+ 	}
+ 	bool CSDLConnector::SupportsHDR() const
+ 	{
+@@ -507,8 +532,8 @@ namespace gamescope
+ 
+ 	bool CSDLBackend::SupportsExplicitSync() const
+ 	{
+-		// We use a Vulkan swapchain, so yes.
+-		return true;
++		// MT6878 kbase has no DRM render node for DRM syncobjs.
++		return g_device.drmRenderFd() >= 0;
+ 	}
+ 
+ 	bool CSDLBackend::IsPaused() const
+@@ -630,6 +655,8 @@ namespace gamescope
+ 		#if SDL_VERSION_ATLEAST(2, 26, 0)
+ 			SDL_GetWindowSizeInPixels( m_Connector.GetSDLWindow(), &width, &height );
+ 		#endif
++			if ( g_uOutputRotation & 1u )
++				std::swap( width, height );
+ 			g_nOutputWidth = width;
+ 			g_nOutputHeight = height;
+ 		}
+@@ -836,6 +863,8 @@ namespace gamescope
+ #if SDL_VERSION_ATLEAST(2, 26, 0)
+ 							SDL_GetWindowSizeInPixels( m_Connector.GetSDLWindow(), &width, &height );
+ #endif
++							if ( g_uOutputRotation & 1u )
++								std::swap( width, height );
+ 							g_nOutputWidth = width;
+ 							g_nOutputHeight = height;
+ 
+diff --git a/src/Backends/WaylandBackend.cpp b/src/Backends/WaylandBackend.cpp
+index bc9293d..01a4642 100644
+--- a/src/Backends/WaylandBackend.cpp
++++ b/src/Backends/WaylandBackend.cpp
+@@ -2271,6 +2271,8 @@ namespace gamescope
+ 
+     OwningRc<IBackendFb> CWaylandBackend::ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf )
+     {
++        if ( !m_pLinuxDmabuf )
++            return nullptr;
+         zwp_linux_buffer_params_v1 *pBufferParams = zwp_linux_dmabuf_v1_create_params( m_pLinuxDmabuf );
+         if ( !pBufferParams )
+         {
+@@ -2360,7 +2362,8 @@ namespace gamescope
+ 
+     bool CWaylandBackend::SupportsExplicitSync() const
+     {
+-        return true;
++        // MT6878 kbase has no DRM render node for DRM syncobjs.
++        return false;
+     }
+ 
+     bool CWaylandBackend::IsPaused() const
+diff --git a/src/Script/Script.cpp b/src/Script/Script.cpp
+index 9833339..fae5bfa 100644
+--- a/src/Script/Script.cpp
++++ b/src/Script/Script.cpp
+@@ -243,16 +243,20 @@ namespace gamescope
+     // GamescopeScript_t
+     //
+ 
+-    std::optional<std::pair<std::string_view, sol::table>> GamescopeScript_t::Config_t::LookupDisplay( CScriptScopedLock &script, std::string_view psvVendor,  uint16_t uProduct, std::string_view psvModel, std::string_view psvDataString )
++    std::optional<std::pair<std::string_view, sol::table>> GamescopeScript_t::Config_t::LookupDisplay( CScriptScopedLock &script, const GamescopeDisplayLookupInfo &display )
+     {
+         int nMaxPrority = -1;
+         std::optional<std::pair<std::string_view, sol::table>> oOutDisplay;
+ 
+         sol::table tDisplay = script->create_table();
+-        tDisplay["vendor"] = psvVendor;
+-        tDisplay["product"] = uProduct;
+-        tDisplay["model"] = psvModel;
+-        tDisplay["data_string"] = psvDataString;
++        tDisplay["vendor"] = display.vendor;
++        tDisplay["product"] = display.product;
++        tDisplay["model"] = display.model;
++        tDisplay["data_string"] = display.dataString;
++        tDisplay["connector"] = display.connector;
++        tDisplay["device_id"] = display.deviceId;
++        tDisplay["internal"] = display.internal;
++        tDisplay["has_edid"] = display.hasEdid;
+ 
+         for ( auto iter : KnownDisplays )
+         {
+diff --git a/src/Script/Script.h b/src/Script/Script.h
+index 1e5a5ff..4f3390d 100644
+--- a/src/Script/Script.h
++++ b/src/Script/Script.h
+@@ -2,7 +2,9 @@
+ 
+ #include "../Utils/Dict.h"
+ 
++#include <cstdint>
+ #include <mutex>
++#include <string_view>
+ 
+ #if HAVE_SCRIPTING
+ 
+@@ -12,6 +14,22 @@ namespace gamescope
+ {
+     class CScriptScopedLock;
+ 
++    // Identity offered to known-display matches(). vendor/product/model/
++    // dataString come from the parsed EDID (physical or synthetic); connector,
++    // deviceId, internal, and hasEdid let profiles match EDID-less internal
++    // panels whose synthetic EDID carries no useful identity of its own.
++    struct GamescopeDisplayLookupInfo
++    {
++        std::string_view vendor;
++        uint16_t product = 0;
++        std::string_view model;
++        std::string_view dataString;
++        std::string_view connector;
++        std::string_view deviceId;
++        bool internal = false;
++        bool hasEdid = false;
++    };
++
+     struct GamescopeScript_t
+     {
+         // Stores table entries, and caches sol::table
+@@ -30,7 +48,7 @@ namespace gamescope
+ 
+             sol::table KnownDisplays;
+ 
+-            std::optional<std::pair<std::string_view, sol::table>> LookupDisplay( CScriptScopedLock &script, std::string_view psvVendor, uint16_t uProduct, std::string_view psvModel, std::string_view psvDataString );
++            std::optional<std::pair<std::string_view, sol::table>> LookupDisplay( CScriptScopedLock &script, const GamescopeDisplayLookupInfo &display );
+         } Config;
+     };
+ 
+diff --git a/src/backend.h b/src/backend.h
+index f35dfb0..fde91d5 100644
+--- a/src/backend.h
++++ b/src/backend.h
+@@ -343,6 +343,11 @@ namespace gamescope
+         virtual OwningRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) = 0;
+ 
+         virtual bool UsesModifiers() const = 0;
++        // Post-blend degamma + 3D LUT on the output (msm DPU): carries the SDR shaper + 3D LUT
++        // after blending, resampled to the hardware's table sizes.
++        virtual bool SupportsOutputLUTs() const { return false; }
++        // An output LUT pair exists; it may be one frame behind the color management state.
++        virtual bool OutputLUTsReady() const { return false; }
+         virtual std::span<const uint64_t> GetSupportedModifiers( uint32_t uDrmFormat ) const = 0;
+ 		inline bool SupportsFormat( uint32_t uDrmFormat ) const
+ 		{
+diff --git a/src/backends.h b/src/backends.h
+index 4e017bf..206ca0a 100644
+--- a/src/backends.h
++++ b/src/backends.h
+@@ -11,6 +11,7 @@ namespace gamescope
+         OpenVR,
+         Headless,
+         Wayland,
++        Ktr2Kms,
+     };
+ 
+     // Backend forward declarations.
+@@ -19,4 +20,5 @@ namespace gamescope
+     class COpenVRBackend;
+     class CHeadlessBackend;
+     class CWaylandBackend;
++    class CKtr2KmsBackend;
+ }
+diff --git a/src/color_helpers.cpp b/src/color_helpers.cpp
+index f59c219..04f48a9 100644
+--- a/src/color_helpers.cpp
++++ b/src/color_helpers.cpp
+@@ -839,8 +839,8 @@ void calcColorTransform( lut1d_t * pShaper, int nLutSize1d,
+ 
+ bool BIsWideGamut( const displaycolorimetry_t & nativeDisplayOutput )
+ {
+-    // Use red as a sentinal for a wide-gamut display
+-    return ( nativeDisplayOutput.primaries.r.x > 0.650f && nativeDisplayOutput.primaries.r.y < 0.320f );
++    // Use red as a sentinal for a wide-gamut display; DCI-P3 red sits exactly on the threshold
++    return ( nativeDisplayOutput.primaries.r.x > 0.650f && nativeDisplayOutput.primaries.r.y <= 0.320f );
+ }
+ 
+ void buildSDRColorimetry( displaycolorimetry_t * pColorimetry, colormapping_t *pMapping,
+diff --git a/src/edid.cpp b/src/edid.cpp
+index 45c83cf..1e0c51f 100644
+--- a/src/edid.cpp
++++ b/src/edid.cpp
+@@ -4,8 +4,10 @@
+ #include "log.hpp"
+ #include "hdmi.h"
+ 
++#include <algorithm>
+ #include <cassert>
+ #include <climits>
++#include <cmath>
+ #include <cstring>
+ #include <cstdlib>
+ 
+@@ -223,6 +225,9 @@ namespace gamescope
+                     uint8_t *dtd = &ext_data[dtd_start];
+                     memmove(dtd + hdr_metadata_block_size_plus_headers, dtd, hdr_metadata_block_size_plus_headers);
+                     dtd_start += hdr_metadata_block_size_plus_headers;
++                    // The descriptor offset must follow the inserted block or
++                    // parsers read the data block as a detailed timing.
++                    ext_data[2] = dtd_start;
+ 
+                     // Data block is where the dtd was.
+                     uint8_t *data_block = dtd;
+@@ -406,4 +411,109 @@ namespace gamescope
+ 
+         return szPath;
+     }
++
++    std::vector<uint8_t> GenerateSimpleEdid( const EdidModeInfo &mode )
++    {
++        if ( !mode.clockKHz || mode.clockKHz > 655350 ||
++             !mode.hdisplay || mode.hdisplay > 4095 ||
++             mode.hsyncStart < mode.hdisplay || mode.hsyncEnd < mode.hsyncStart || mode.htotal < mode.hsyncEnd ||
++             !mode.vdisplay || mode.vdisplay > 4095 ||
++             mode.vsyncStart < mode.vdisplay || mode.vsyncEnd < mode.vsyncStart || mode.vtotal < mode.vsyncEnd )
++        {
++            return {};
++        }
++
++        // Physical size is optional info; report unknown rather than failing
++        // when the connector reports nothing or something unencodable.
++        uint32_t widthMm = mode.physicalWidthMm;
++        uint32_t heightMm = mode.physicalHeightMm;
++        if ( !widthMm || widthMm > 4095 || !heightMm || heightMm > 4095 )
++            widthMm = heightMm = 0;
++
++        const uint32_t hblank = mode.htotal - mode.hdisplay;
++        const uint32_t vblank = mode.vtotal - mode.vdisplay;
++        if ( !hblank || hblank > 4095 || !vblank || vblank > 4095 )
++            return {};
++
++        // These fields only describe timing to EDID readers; the mode comes from the
++        // kernel. A large front porch (ICNA3512: 412 lines) overflows the DTD, so clamp.
++        const uint32_t hsyncOffset = std::min<uint32_t>( mode.hsyncStart - mode.hdisplay, 1023 );
++        const uint32_t hsyncWidth = std::clamp<uint32_t>( mode.hsyncEnd - mode.hsyncStart, 1, 1023 );
++        const uint32_t vsyncOffset = std::min<uint32_t>( mode.vsyncStart - mode.vdisplay, 63 );
++        const uint32_t vsyncWidth = std::clamp<uint32_t>( mode.vsyncEnd - mode.vsyncStart, 1, 63 );
++
++        const uint32_t pixelClock10KHz = ( mode.clockKHz + 5 ) / 10;
++        if ( !pixelClock10KHz || pixelClock10KHz > UINT16_MAX )
++            return {};
++
++        std::vector<uint8_t> edid = GenerateSimpleEdid( mode.hdisplay, mode.vdisplay );
++        uint8_t *dtd = &edid[0x36];
++        std::fill( dtd, dtd + EDID_BYTE_DESCRIPTOR_SIZE, 0 );
++
++        dtd[0] = pixelClock10KHz & 0xff;
++        dtd[1] = ( pixelClock10KHz >> 8 ) & 0xff;
++        dtd[2] = mode.hdisplay & 0xff;
++        dtd[3] = hblank & 0xff;
++        dtd[4] = ( ( mode.hdisplay >> 8 ) << 4 ) | ( hblank >> 8 );
++        dtd[5] = mode.vdisplay & 0xff;
++        dtd[6] = vblank & 0xff;
++        dtd[7] = ( ( mode.vdisplay >> 8 ) << 4 ) | ( vblank >> 8 );
++        dtd[8] = hsyncOffset & 0xff;
++        dtd[9] = hsyncWidth & 0xff;
++        dtd[10] = ( ( vsyncOffset & 0xf ) << 4 ) | ( vsyncWidth & 0xf );
++        dtd[11] = ( ( hsyncOffset >> 8 ) << 6 ) |
++                  ( ( hsyncWidth >> 8 ) << 4 ) |
++                  ( ( vsyncOffset >> 4 ) << 2 ) |
++                    ( vsyncWidth >> 4 );
++        dtd[12] = widthMm & 0xff;
++        dtd[13] = heightMm & 0xff;
++        dtd[14] = ( ( widthMm >> 8 ) << 4 ) | ( heightMm >> 8 );
++        dtd[17] = 0x18 |
++                  ( mode.vsyncPositive ? 0x04 : 0 ) |
++                  ( mode.hsyncPositive ? 0x02 : 0 );
++
++        edid[0x15] = std::min<uint32_t>( 255, ( widthMm + 5 ) / 10 );
++        edid[0x16] = std::min<uint32_t>( 255, ( heightMm + 5 ) / 10 );
++
++        // The template blob carries Deck-OLED-like wide-gamut chromaticity,
++        // which downstream colorimetry would trust. A generic panel should
++        // advertise plain sRGB instead.
++        const auto to10Bit = []( float coord ) -> uint32_t
++        {
++            return std::min<uint32_t>( 1023, static_cast<uint32_t>( lroundf( coord * 1024.0f ) ) );
++        };
++        const uint32_t rx = to10Bit( 0.640f ), ry = to10Bit( 0.330f );
++        const uint32_t gx = to10Bit( 0.300f ), gy = to10Bit( 0.600f );
++        const uint32_t bx = to10Bit( 0.150f ), by = to10Bit( 0.060f );
++        const uint32_t wx = to10Bit( 0.3127f ), wy = to10Bit( 0.3290f );
++        edid[0x19] = ( ( rx & 3 ) << 6 ) | ( ( ry & 3 ) << 4 ) | ( ( gx & 3 ) << 2 ) | ( gy & 3 );
++        edid[0x1a] = ( ( bx & 3 ) << 6 ) | ( ( by & 3 ) << 4 ) | ( ( wx & 3 ) << 2 ) | ( wy & 3 );
++        edid[0x1b] = rx >> 2;
++        edid[0x1c] = ry >> 2;
++        edid[0x1d] = gx >> 2;
++        edid[0x1e] = gy >> 2;
++        edid[0x1f] = bx >> 2;
++        edid[0x20] = by >> 2;
++        edid[0x21] = wx >> 2;
++        edid[0x22] = wy >> 2;
++
++        // The template's 45-90Hz range limits contradict the real mode; blanking it
++        // also requires clearing the continuous-frequency bit, which mandates one.
++        edid[0x18] &= ~0x01;
++        uint8_t *dummyDescriptor = &edid[0x5a];
++        std::fill( dummyDescriptor, dummyDescriptor + EDID_BYTE_DESCRIPTOR_SIZE, 0 );
++        dummyDescriptor[3] = 0x10;
++
++        // Keep a valid, empty CTA extension so display policy can add metadata
++        // without replacing this baseline EDID.
++        uint8_t *cta = &edid[EDID_BLOCK_SIZE];
++        std::fill( cta, cta + EDID_BLOCK_SIZE, 0 );
++        cta[0] = DI_EDID_EXT_CEA;
++        cta[1] = 3;
++        cta[2] = 4;
++        patch_edid_checksum( cta );
++
++        patch_edid_checksum( &edid[0] );
++        return edid;
++    }
+ }
+diff --git a/src/edid.h b/src/edid.h
+index 137350c..397a089 100644
+--- a/src/edid.h
++++ b/src/edid.h
+@@ -9,9 +9,27 @@ namespace gamescope
+ {
+     struct BackendConnectorHDRInfo;
+ 
++    struct EdidModeInfo
++    {
++        uint32_t clockKHz = 0;
++        uint32_t hdisplay = 0;
++        uint32_t hsyncStart = 0;
++        uint32_t hsyncEnd = 0;
++        uint32_t htotal = 0;
++        uint32_t vdisplay = 0;
++        uint32_t vsyncStart = 0;
++        uint32_t vsyncEnd = 0;
++        uint32_t vtotal = 0;
++        uint32_t physicalWidthMm = 0;
++        uint32_t physicalHeightMm = 0;
++        bool hsyncPositive = false;
++        bool vsyncPositive = false;
++    };
++
+     const char *GetPatchedEdidPath();
+     void WritePatchedEdid( std::span<const uint8_t> pEdid, const BackendConnectorHDRInfo &hdrInfo, bool bRotate );
+     std::vector<uint8_t> GenerateSimpleEdid( uint32_t uWidth, uint32_t uHeight );
++    std::vector<uint8_t> GenerateSimpleEdid( const EdidModeInfo &mode );
+     const char *EnsureVirtualEdid();
+ 
+     std::optional<std::vector<uint8_t>> PatchEdid( std::span<const uint8_t> pEdid, const BackendConnectorHDRInfo &hdrInfo, bool bRotate );
+diff --git a/src/main.cpp b/src/main.cpp
+index 7859cae..8c6eb2c 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -54,6 +54,8 @@ const char *g_pOriginalDisplay = nullptr;
+ const char *g_pOriginalWaylandDisplay = nullptr;
+ 
+ bool g_bAllowDeferredBackend = false;
++bool g_bExposeClientSampleableFormats = false;
++bool g_bForceVulkanRealtime = false;
+ 
+ int g_nCursorScaleHeight = -1;
+ 
+@@ -96,6 +98,8 @@ const struct option *gamescope_options = (struct option[]){
+ 	{ "immediate-flips", no_argument, nullptr, 0 },
+ 	{ "framerate-limit", required_argument, nullptr, 0 },
+ 	{ "lease-connector", required_argument, nullptr, 0 },
++	{ "drm-lease-client", required_argument, nullptr, 0 },
++	{ "drm-lease-yield", no_argument, nullptr, 0 },
+ 	{ "ignore-touch-device", required_argument, nullptr, 0 },
+ 
+ 	// openvr options
+@@ -165,6 +169,8 @@ const struct option *gamescope_options = (struct option[]){
+ 	{ "mura-map", required_argument, nullptr, 0 },
+ 
+ 	{ "allow-deferred-backend", no_argument, nullptr, 0 },
++	{ "expose-client-sampleable-formats", no_argument, nullptr, 0 },
++	{ "force-vulkan-realtime", no_argument, nullptr, 0 },
+ 	{ "keep-alive", no_argument, nullptr, 0 },
+ 
+ 	{} // keep last
+@@ -219,6 +225,8 @@ const char usage[] =
+ 	"  --force-windows-fullscreen     force windows inside of gamescope to be the size of the nested display (fullscreen)\n"
+ 	"  --cursor-scale-height          if specified, sets a base output height to linearly scale the cursor against.\n"
+ 	"  --lease-connector              if specified, marks a display connector for DRM leasing.\n"
++	"  --drm-lease-client             use a DRM lease from the given socket.\n"
++	"  --drm-lease-yield              give the lease up to drm-lease-v1 clients while they run.\n"
+ 	"  --ignore-touch-device          if specified, disables touch input for a given display.\n"
+ 	"  --virtual-connector-strategy   Specifies how we should make virtual connectors.\n"
+ 	"  --hdr-enabled                  enable HDR output (needs Gamescope WSI layer enabled for support from clients)\n"
+@@ -292,6 +300,9 @@ const char usage[] =
+ 	"\n"
+ 	"Platform options:\n"
+ 	"  --allow-deferred-backend       Allows initting the backend in a deferred way, if it doesn't work immediately. (Note: This has some very minor correctness compromises that you should consider wrt. your platform with modifiers, etc).\n"
++	"  --expose-client-sampleable-formats\n"
++	"                                 Advertise Vulkan-sampleable client DMA-BUF formats even when the output backend cannot scan them out directly.\n"
++	"  --force-vulkan-realtime        Request realtime-priority Vulkan queues without CAP_SYS_NICE.\n"
+ 	"  --keep-alive                   Keep Gamescope alive even when the primary process has died.\n"
+ 	"\n"
+ 	"Keyboard shortcuts:\n"
+@@ -484,6 +495,10 @@ static enum gamescope::GamescopeBackend parse_backend_name(const char *str)
+ 		return gamescope::GamescopeBackend::Headless;
+ 	} else if (strcmp(str, "wayland") == 0) {
+ 		return gamescope::GamescopeBackend::Wayland;
++#if HAVE_DRM
++	} else if (strcmp(str, "ktr2kms") == 0) {
++		return gamescope::GamescopeBackend::Ktr2Kms;
++#endif
+ 	} else {
+ 		fprintf( stderr, "gamescope: invalid value for --backend\n" );
+ 		exit(1);
+@@ -519,6 +534,10 @@ static std::vector<uint32_t> parse_custom_refresh_rates( const char *str )
+ 
+ static enum gamescope::GamescopeBackend auto_select_backend()
+ {
++#if HAVE_DRM
++	if ( getenv( "KTR2_KMS_HANDOFF_SOCK" ) != NULL || getenv( "KTR2_DRM_MASTER_FD" ) != NULL )
++		return gamescope::GamescopeBackend::Ktr2Kms;
++#endif
+ 	if ( getenv( "WAYLAND_DISPLAY" ) != NULL )
+ 		return gamescope::GamescopeBackend::Wayland;
+ 	else if ( getenv( "DISPLAY" ) != NULL )
+@@ -777,8 +796,12 @@ int g_nPreferredOutputHeight = 0;
+ bool g_bExposeWayland = false;
+ const char *g_sOutputName = nullptr;
+ const char *g_sLeaseConnectorName = nullptr;
++const char *g_sDrmLeaseClientSocket = nullptr;
++bool g_bDrmLeaseYield = false;
+ const char *g_sIgnoreTouchDevice = nullptr;
+ std::atomic<int> g_nActiveLeaseClients = { 0 };
++std::atomic<int> g_nProtocolLeaseHolders = { 0 };
++std::mutex g_LeaseGrantMutex;
+ bool g_bDebugLayers = false;
+ bool g_bForceDisableColorMgmt = false;
+ bool g_bRt = false;
+@@ -938,10 +961,18 @@ int main(int argc, char **argv)
+ 					g_bLaunchMangoapp = true;
+ 				} else if (strcmp(opt_name, "allow-deferred-backend") == 0) {
+ 					g_bAllowDeferredBackend = true;
++				} else if (strcmp(opt_name, "expose-client-sampleable-formats") == 0) {
++					g_bExposeClientSampleableFormats = true;
++				} else if (strcmp(opt_name, "force-vulkan-realtime") == 0) {
++					g_bForceVulkanRealtime = true;
+ 				} else if (strcmp(opt_name, "keep-alive") == 0) {
+ 					cv_shutdown_on_primary_child_death = false;
+ 				} else if (strcmp(opt_name, "lease-connector") == 0) {
+ 					g_sLeaseConnectorName = optarg;
++				} else if (strcmp(opt_name, "drm-lease-client") == 0) {
++					g_sDrmLeaseClientSocket = optarg;
++				} else if (strcmp(opt_name, "drm-lease-yield") == 0) {
++					g_bDrmLeaseYield = true;
+ 				} else if (strcmp(opt_name, "ignore-touch-device") == 0) {
+ 					g_sIgnoreTouchDevice = optarg;
+ 				} else if (strcmp(opt_name, "virtual-connector-strategy") == 0) {
+@@ -1049,6 +1080,17 @@ int main(int argc, char **argv)
+ 		eCurrentBackend = auto_select_backend();
+ 	}
+ 
++	if ( g_sDrmLeaseClientSocket && eCurrentBackend != gamescope::GamescopeBackend::DRM )
++	{
++		fprintf( stderr, "gamescope: --drm-lease-client requires --backend drm\n" );
++		return 1;
++	}
++	if ( g_sDrmLeaseClientSocket && g_sLeaseConnectorName )
++	{
++		fprintf( stderr, "gamescope: --drm-lease-client cannot be used with --lease-connector\n" );
++		return 1;
++	}
++
+ 	if ( g_pOriginalWaylandDisplay != NULL )
+ 	{
+         if (CheckWaylandPresentationTime())
+@@ -1091,6 +1133,12 @@ int main(int argc, char **argv)
+ 			gamescope::IBackend::Set<gamescope::CHeadlessBackend>();
+ 			break;
+ 
++#if HAVE_DRM
++		case gamescope::GamescopeBackend::Ktr2Kms:
++			gamescope::IBackend::Set<gamescope::CKtr2KmsBackend>();
++			break;
++#endif
++
+ 		case gamescope::GamescopeBackend::Wayland:
+ 			gamescope::IBackend::Set<gamescope::CWaylandBackend>();
+ #if HAVE_SDL2
+diff --git a/src/main.hpp b/src/main.hpp
+index c80832f..f067da4 100644
+--- a/src/main.hpp
++++ b/src/main.hpp
+@@ -3,6 +3,7 @@
+ #include <getopt.h>
+ 
+ #include <atomic>
++#include <mutex>
+ #include <vector>
+ #include <optional>
+ #include <string_view>
+@@ -38,6 +39,8 @@ extern bool g_bGrabbed;
+ extern float g_mouseSensitivity;
+ extern const char *g_sOutputName;
+ extern const char *g_sLeaseConnectorName;
++extern const char *g_sDrmLeaseClientSocket;
++extern bool g_bDrmLeaseYield;
+ extern const char *g_sIgnoreTouchDevice;
+ extern bool g_bExternalForced;
+ extern std::vector<uint32_t> g_customRefreshRates;
+@@ -50,6 +53,57 @@ extern std::vector<uint32_t> g_customRefreshRates;
+ // normally so the bottom touchscreen works in the Plasma session.
+ extern std::atomic<int> g_nActiveLeaseClients;
+ 
++// Protocol-frontend holders; each is also counted in g_nActiveLeaseClients.
++extern std::atomic<int> g_nProtocolLeaseHolders;
++
++// Lease grants/releases on both frontends mutate the counters under this
++// lock; reads stay lock-free.
++extern std::mutex g_LeaseGrantMutex;
++
++bool drm_lease_available();
++int drm_lease_dup_fd();
++int drm_lease_open_enum_fd();
++const char *drm_lease_connector_name();
++uint32_t drm_lease_connector_id();
++void drm_lease_blank();
++
++enum class DrmLeaseEventType : uint32_t
++{
++	Down = 1,
++	Motion,
++	Up,
++	// Broker to a yielding companion: stop using the lease / take it back.
++	Suspend,
++	Resume,
++	// Broker to companion: mirror the broker's internal screen sleep.
++	Sleep,
++	Wake,
++};
++
++struct DrmLeaseEvent
++{
++	DrmLeaseEventType type;
++	int32_t touchId;
++	uint32_t time;
++	float x;
++	float y;
++};
++
++void drm_lease_send_touch( DrmLeaseEventType type, double x, double y, int touchId, uint32_t time );
++
++// Suspends a yielding companion for a protocol client; true only once it
++// acknowledged that nothing of its can commit; false leaves it the holder.
++bool drm_lease_companion_suspend( int nTimeoutMs );
++void drm_lease_companion_resume();
++void drm_lease_set_companion_locked( bool bLocked );
++// True while a connected companion may still commit to the lease.
++bool drm_lease_companion_active();
++
++// Companion side (--drm-lease-client). quiesce returns false when a
++// present or the flip reader could not be stopped in time.
++bool drm_lease_client_suspended();
++bool drm_lease_client_quiesce();
++
+ enum class GamescopeUpscaleFilter : uint32_t
+ {
+     LINEAR = 0,
+@@ -78,6 +132,8 @@ static constexpr bool SgsrSupportsInput( GamescopeAppTextureColorspace eColorspa
+ // Sharp ran FSR before SGSR existed, so HDR keeps that rather than losing the sharpening. Neither pre-pass reads the YCbCr slot.
+ static constexpr GamescopeUpscaleFilter ResolveUpscaleFilter( GamescopeUpscaleFilter eFilter, GamescopeAppTextureColorspace eColorspace, bool bYcbcr )
+ {
++    if ( eFilter == GamescopeUpscaleFilter::FSR && SgsrSupportsInput( eColorspace, bYcbcr ) )
++        return GamescopeUpscaleFilter::SGSR;
+     if ( eFilter != GamescopeUpscaleFilter::SGSR || SgsrSupportsInput( eColorspace, bYcbcr ) )
+         return eFilter;
+     return bYcbcr ? GamescopeUpscaleFilter::LINEAR : GamescopeUpscaleFilter::FSR;
+diff --git a/src/mangoapp.cpp b/src/mangoapp.cpp
+index 32f1e2a..95a502a 100644
+--- a/src/mangoapp.cpp
++++ b/src/mangoapp.cpp
+@@ -16,7 +16,7 @@
+ #include "main.hpp"
+ 
+ static bool inited = false;
+-static int msgid = 0;
++static int msgid = -1;
+ std::atomic<uint32_t> g_uScanoutRefreshmHz = 0;
+ static std::mutex s_SnapshotMutex;
+ static std::unordered_map<uint32_t, MangoappSnapshot_t> s_ConnectorSnapshots;
+@@ -51,8 +51,11 @@ struct mangoapp_msg_v1 {
+ } __attribute__((packed));
+ 
+ void init_mangoapp(){
+-    int key = ftok("mangoapp", 65);
+-    msgid = msgget(key, 0666 | IPC_CREAT);
++    // A lease client must not feed the session's shared mangoapp queue
++    if (!g_sDrmLeaseClientSocket) {
++        int key = ftok("mangoapp", 65);
++        msgid = msgget(key, 0666 | IPC_CREAT);
++    }
+     inited = true;
+ }
+ 
+diff --git a/src/meson.build b/src/meson.build
+index 498bca6..6095028 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -134,6 +134,7 @@ libinput_dep = dependency('libinput', required: true)
+ gamescope_cpp_args = []
+ if drm_dep.found()
+   src += 'Backends/DRMBackend.cpp'
++  src += 'Backends/Ktr2KmsBackend.cpp'
+   src += 'modegen.cpp'
+   required_wlroots_features += 'libinput_backend'
+   liftoff_dep = dependency(
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index 77134f2..2055acf 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -480,29 +480,36 @@ bool CVulkanDevice::createDevice()
+ 		};
+ 		vk.GetPhysicalDeviceProperties2( physDev(), &props2 );
+ 
+-		if ( !GetBackend()->UsesVulkanSwapchain() && !drmProps.hasPrimary ) {
+-			vk_log.errorf( "physical device has no primary node" );
++		if ( GetBackend()->IsSessionBased() && !drmProps.hasPrimary ) {
++			vk_log.errorf( "session backend physical device has no primary node" );
+ 			return false;
+ 		}
+ 		if ( !drmProps.hasRender ) {
+-			vk_log.errorf( "physical device has no render node" );
+-			return false;
++			// MT6878 kbase exposes Vulkan through /dev/mali0 without a DRM
++			// render node. Nested backends can present without that fd.
++			if ( GetBackend()->IsSessionBased() ) {
++				vk_log.errorf( "session backend physical device has no render node" );
++				return false;
++			}
++			vk_log.warnf( "physical device has no render node; using Vulkan swapchain backend" );
+ 		}
+ 
+-		dev_t renderDevId = makedev( drmProps.renderMajor, drmProps.renderMinor );
+-		drmDevice *drmDev = nullptr;
+-		if (drmGetDeviceFromDevId(renderDevId, 0, &drmDev) != 0) {
+-			vk_log.errorf( "drmGetDeviceFromDevId() failed" );
+-			return false;
+-		}
+-		assert(drmDev->available_nodes & (1 << DRM_NODE_RENDER));
+-		const char *drmRenderName = drmDev->nodes[DRM_NODE_RENDER];
++		if ( drmProps.hasRender ) {
++			dev_t renderDevId = makedev( drmProps.renderMajor, drmProps.renderMinor );
++			drmDevice *drmDev = nullptr;
++			if (drmGetDeviceFromDevId(renderDevId, 0, &drmDev) != 0) {
++				vk_log.errorf( "drmGetDeviceFromDevId() failed" );
++				return false;
++			}
++			assert(drmDev->available_nodes & (1 << DRM_NODE_RENDER));
++			const char *drmRenderName = drmDev->nodes[DRM_NODE_RENDER];
+ 
+-		m_drmRendererFd = open( drmRenderName, O_RDWR | O_CLOEXEC );
+-		drmFreeDevice(&drmDev);
+-		if ( m_drmRendererFd < 0 ) {
+-			vk_log.errorf_errno( "failed to open DRM render node" );
+-			return false;
++			m_drmRendererFd = open( drmRenderName, O_RDWR | O_CLOEXEC );
++			drmFreeDevice(&drmDev);
++			if ( m_drmRendererFd < 0 ) {
++				vk_log.errorf_errno( "failed to open DRM render node" );
++				return false;
++			}
+ 		}
+ 
+ 		if ( drmProps.hasPrimary ) {
+@@ -2142,6 +2149,12 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
+ 		usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+ 	}
+ 
++	if ( flags.bFlippable == true && GetBackend()->UsesVulkanSwapchain() && g_device.drmRenderFd() < 0 )
++	{
++		// Nested swapchain backends composite via Vulkan without DRM scanout export.
++		flags.bFlippable = false;
++	}
++
+ 	if ( flags.bFlippable == true )
+ 	{
+ 		flags.bExportable = true;
+@@ -2262,7 +2275,7 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
+ 
+ 	std::vector<uint64_t> modifiers = {};
+ 	// TODO(JoshA): Move this code to backend for making flippable image.
+-	if ( GetBackend()->UsesModifiers() && flags.bFlippable && g_device.supportsModifiers() && !pDMA )
++	if ( ( GetBackend()->UsesModifiers() || flags.bLinear ) && flags.bFlippable && g_device.supportsModifiers() && !pDMA )
+ 	{
+ 		assert( drmFormat != DRM_FORMAT_INVALID );
+ 
+@@ -2856,6 +2869,9 @@ CVulkanTexture::~CVulkanTexture( void )
+ 
+ int CVulkanTexture::memoryFence()
+ {
++	if ( !m_bExternal )
++		return -1;
++
+ 	const VkMemoryGetFdInfoKHR memory_get_fd_info = {
+ 		.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+ 		.memory = m_vkImageMemory,
+@@ -3298,11 +3314,25 @@ extern bool g_bOutputHDREnabled;
+ 
+ bool vulkan_make_swapchain( VulkanOutput_t *pOutput )
+ {
+-	uint32_t imageCount = pOutput->surfaceCaps.minImageCount + 1;
++	uint32_t imageCount = ( !GetBackend()->IsSessionBased() && g_device.drmRenderFd() < 0 )
++		? pOutput->surfaceCaps.minImageCount
++		: pOutput->surfaceCaps.minImageCount + 1;
+ 	uint32_t formatCount = pOutput->surfaceFormats.size();
+ 	uint32_t surfaceFormat = formatCount;
+ 	VkColorSpaceKHR preferredColorSpace = g_bOutputHDREnabled ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+ 
++	// Prefer 8-bit B8G8R8A8_UNORM for nested SDR kbase swapchains so Weston's
++	// pixman renderer avoids per-pixel 10-bit to 8-bit software conversion.
++	if ( !g_bOutputHDREnabled && !GetBackend()->IsSessionBased() && g_device.drmRenderFd() < 0 )
++	{
++		for ( surfaceFormat = 0; surfaceFormat < formatCount; surfaceFormat++ )
++		{
++			if ( pOutput->surfaceFormats[ surfaceFormat ].format == VK_FORMAT_B8G8R8A8_UNORM &&
++			     pOutput->surfaceFormats[ surfaceFormat ].colorSpace == preferredColorSpace )
++				break;
++		}
++	}
++
+ 	if ( surfaceFormat == formatCount )
+ 	{
+ 		for ( surfaceFormat = 0; surfaceFormat < formatCount; surfaceFormat++ )
+@@ -3351,7 +3381,12 @@ bool vulkan_make_swapchain( VulkanOutput_t *pOutput )
+ 		.pViewFormats = formats,
+ 	};
+ 
+-	vk_log.infof("Creating Gamescope nested swapchain with format %u and colorspace %u", eVkFormat, pOutput->surfaceFormats[surfaceFormat].colorSpace);
++	uint32_t uSwapWidth = g_nOutputWidth;
++	uint32_t uSwapHeight = g_nOutputHeight;
++	if ( g_uOutputRotation & 1u )
++		std::swap( uSwapWidth, uSwapHeight );
++
++	vk_log.infof("Creating Gamescope nested swapchain %ux%u (rot=%u) with format %u and colorspace %u", uSwapWidth, uSwapHeight, g_uOutputRotation, eVkFormat, pOutput->surfaceFormats[surfaceFormat].colorSpace);
+ 
+ 	VkSwapchainCreateInfoKHR createInfo = {
+ 		.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+@@ -3362,8 +3397,8 @@ bool vulkan_make_swapchain( VulkanOutput_t *pOutput )
+ 		.imageFormat = eVkFormat,
+ 		.imageColorSpace = pOutput->surfaceFormats[surfaceFormat].colorSpace,
+ 		.imageExtent = {
+-			.width = g_nOutputWidth,
+-			.height = g_nOutputHeight,
++			.width = uSwapWidth,
++			.height = uSwapHeight,
+ 		},
+ 		.imageArrayLayers = 1,
+ 		.imageUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+@@ -3388,7 +3423,7 @@ bool vulkan_make_swapchain( VulkanOutput_t *pOutput )
+ 	{
+ 		pOutput->outputImages[i] = new CVulkanTexture();
+ 
+-		if ( !pOutput->outputImages[i]->BInitFromSwapchain(swapchainImages[i], g_nOutputWidth, g_nOutputHeight, eVkFormat))
++		if ( !pOutput->outputImages[i]->BInitFromSwapchain(swapchainImages[i], uSwapWidth, uSwapHeight, eVkFormat))
+ 			return false;
+ 	}
+ 
+@@ -3433,6 +3468,8 @@ static bool vulkan_make_output_images( VulkanOutput_t *pOutput )
+ 	CVulkanTexture::createFlags outputImageflags;
+ 	outputImageflags.bFlippable = true;
+ 	outputImageflags.bStorage = true;
++	if ( !GetBackend()->UsesModifiers() && g_device.drmRenderFd() < 0 )
++		outputImageflags.bLinear = true;
+ 	outputImageflags.bTransferSrc = true; // for screenshots
+ 	outputImageflags.bSampled = true; // for pipewire blits
+ 	outputImageflags.bOutputImage = true;
+@@ -3845,7 +3882,7 @@ static gamescope::Rc<CVulkanTexture> acquire_pooled_texture( auto& pool, uint32_
+ 			textureFlags.bTransferDst = true;
+ 			textureFlags.bStorage = true;
+ 			textureFlags.bSampled = true; // required for RGB-to-NV12 shader to sample this texture
+-			if (exportable || drmFormat == DRM_FORMAT_NV12) {
++			if ((exportable || drmFormat == DRM_FORMAT_NV12) && g_device.drmRenderFd() >= 0) {
+ 				textureFlags.bExportable = true;
+ 				textureFlags.bLinear = true; // TODO: support multi-planar DMA-BUF export via PipeWire
+ 			}
+@@ -4858,85 +4895,157 @@ struct wlr_renderer *vulkan_renderer_create( void )
+ 	return &renderer->base;
+ }
+ 
+-gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struct wlr_buffer *buf, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb )
++static bool vulkan_upload_shm_to_texture( gamescope::Rc<CVulkanTexture> pTex, const void *src, uint32_t drmFormat, size_t stride, uint32_t height )
+ {
+-
+-	struct wlr_dmabuf_attributes dmabuf = {0};
+-	if ( wlr_buffer_get_dmabuf( buf, &dmabuf ) )
++	struct ShmUploadSlot
+ 	{
+-		return vulkan_create_texture_from_dmabuf( &dmabuf, pBackendFb );
+-	}
++		VkBuffer buffer = VK_NULL_HANDLE;
++		VkDeviceMemory memory = VK_NULL_HANDLE;
++		void *mapped = nullptr;
++		VkDeviceSize size = 0;
++		uint64_t lastSeq = 0;
++	};
+ 
+-	VkResult result;
++	static constexpr size_t kShmSlots = 3;
++	static std::mutex s_shmMutex;
++	static ShmUploadSlot s_shmSlots[kShmSlots];
++	static size_t s_shmSlotIdx = 0;
+ 
+-	void *src;
+-	uint32_t drmFormat;
+-	size_t stride;
+-	if ( !wlr_buffer_begin_data_ptr_access( buf, WLR_BUFFER_DATA_PTR_ACCESS_READ, &src, &drmFormat, &stride ) )
+-	{
+-		return nullptr;
+-	}
++	const VkDeviceSize needed = static_cast<VkDeviceSize>( stride ) * height;
++	if ( needed == 0 || !src || pTex == nullptr )
++		return false;
+ 
+-	uint32_t width = buf->width;
+-	uint32_t height = buf->height;
++	std::lock_guard<std::mutex> lock( s_shmMutex );
+ 
+-	VkBufferCreateInfo bufferCreateInfo = {
+-		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+-		.size = stride * height,
+-		.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+-	};
+-	VkBuffer buffer;
+-	result = g_device.vk.CreateBuffer( g_device.device(), &bufferCreateInfo, nullptr, &buffer );
+-	if ( result != VK_SUCCESS )
++	ShmUploadSlot &slot = s_shmSlots[s_shmSlotIdx];
++	s_shmSlotIdx = ( s_shmSlotIdx + 1 ) % kShmSlots;
++
++	// Only wait for this slot's upload from 3 frames ago (typically already retired).
++	if ( slot.lastSeq != 0 )
+ 	{
+-		wlr_buffer_end_data_ptr_access( buf );
+-		return nullptr;
++		g_device.wait( slot.lastSeq );
++		slot.lastSeq = 0;
+ 	}
+ 
+-	VkMemoryRequirements memRequirements;
+-	g_device.vk.GetBufferMemoryRequirements(g_device.device(), buffer, &memRequirements);
+-
+-	uint32_t memTypeIndex =  g_device.findMemoryType(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT|VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, memRequirements.memoryTypeBits );
+-	if ( memTypeIndex == ~0u )
++	if ( needed > slot.size || slot.buffer == VK_NULL_HANDLE )
+ 	{
+-		wlr_buffer_end_data_ptr_access( buf );
+-		return nullptr;
+-	}
++		if ( slot.mapped )
++		{
++			g_device.vk.UnmapMemory( g_device.device(), slot.memory );
++			slot.mapped = nullptr;
++		}
++		if ( slot.buffer != VK_NULL_HANDLE )
++		{
++			g_device.vk.DestroyBuffer( g_device.device(), slot.buffer, nullptr );
++			slot.buffer = VK_NULL_HANDLE;
++		}
++		if ( slot.memory != VK_NULL_HANDLE )
++		{
++			g_device.vk.FreeMemory( g_device.device(), slot.memory, nullptr );
++			slot.memory = VK_NULL_HANDLE;
++		}
++		slot.size = 0;
+ 
+-	VkMemoryAllocateInfo allocInfo = {
+-		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+-		.allocationSize = memRequirements.size,
+-		.memoryTypeIndex = memTypeIndex,
+-	};
++		VkBufferCreateInfo bufferCreateInfo = {
++			.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++			.size = needed,
++			.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
++		};
++		if ( g_device.vk.CreateBuffer( g_device.device(), &bufferCreateInfo, nullptr, &slot.buffer ) != VK_SUCCESS )
++			return false;
+ 
+-	VkDeviceMemory bufferMemory;
+-	result = g_device.vk.AllocateMemory( g_device.device(), &allocInfo, nullptr, &bufferMemory);
+-	if ( result != VK_SUCCESS )
+-	{
+-		wlr_buffer_end_data_ptr_access( buf );
+-		return nullptr;
++		VkMemoryRequirements memRequirements;
++		g_device.vk.GetBufferMemoryRequirements( g_device.device(), slot.buffer, &memRequirements );
++		uint32_t memTypeIndex = g_device.findMemoryType( VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, memRequirements.memoryTypeBits );
++		if ( memTypeIndex == ~0u )
++		{
++			g_device.vk.DestroyBuffer( g_device.device(), slot.buffer, nullptr );
++			slot.buffer = VK_NULL_HANDLE;
++			return false;
++		}
++
++		VkMemoryAllocateInfo allocInfo = {
++			.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++			.allocationSize = memRequirements.size,
++			.memoryTypeIndex = memTypeIndex,
++		};
++		if ( g_device.vk.AllocateMemory( g_device.device(), &allocInfo, nullptr, &slot.memory ) != VK_SUCCESS )
++		{
++			g_device.vk.DestroyBuffer( g_device.device(), slot.buffer, nullptr );
++			slot.buffer = VK_NULL_HANDLE;
++			return false;
++		}
++		if ( g_device.vk.BindBufferMemory( g_device.device(), slot.buffer, slot.memory, 0 ) != VK_SUCCESS )
++		{
++			g_device.vk.DestroyBuffer( g_device.device(), slot.buffer, nullptr );
++			g_device.vk.FreeMemory( g_device.device(), slot.memory, nullptr );
++			slot.buffer = VK_NULL_HANDLE;
++			slot.memory = VK_NULL_HANDLE;
++			return false;
++		}
++		if ( g_device.vk.MapMemory( g_device.device(), slot.memory, 0, VK_WHOLE_SIZE, 0, &slot.mapped ) != VK_SUCCESS )
++		{
++			g_device.vk.DestroyBuffer( g_device.device(), slot.buffer, nullptr );
++			g_device.vk.FreeMemory( g_device.device(), slot.memory, nullptr );
++			slot.buffer = VK_NULL_HANDLE;
++			slot.memory = VK_NULL_HANDLE;
++			slot.mapped = nullptr;
++			return false;
++		}
++		slot.size = needed;
+ 	}
+ 
+-	result = g_device.vk.BindBufferMemory( g_device.device(), buffer, bufferMemory, 0 );
+-	if ( result != VK_SUCCESS )
++	memcpy( slot.mapped, src, needed );
++
++	auto cmdBuffer = g_device.commandBuffer();
++	cmdBuffer->copyBufferToImage( slot.buffer, 0, stride / DRMFormatGetBPP( drmFormat ), pTex );
++	// Make transfer write visible to subsequent compute composite shaders on the same queue.
++	cmdBuffer->insertBarrier( false );
++	slot.lastSeq = g_device.submit( std::move( cmdBuffer ) );
++	return true;
++}
++
++bool vulkan_update_texture_from_wlr_buffer( gamescope::Rc<CVulkanTexture> pTex, struct wlr_buffer *buf )
++{
++	if ( pTex == nullptr || !buf )
++		return false;
++
++	struct wlr_dmabuf_attributes dmabuf = {0};
++	if ( wlr_buffer_get_dmabuf( buf, &dmabuf ) )
++		return true;
++
++	void *src = nullptr;
++	uint32_t drmFormat = 0;
++	size_t stride = 0;
++	if ( !wlr_buffer_begin_data_ptr_access( buf, WLR_BUFFER_DATA_PTR_ACCESS_READ, &src, &drmFormat, &stride ) )
++		return false;
++
++	bool ok = false;
++	if ( pTex->width() == static_cast<uint32_t>( buf->width ) && pTex->height() == static_cast<uint32_t>( buf->height ) )
++		ok = vulkan_upload_shm_to_texture( pTex, src, drmFormat, stride, static_cast<uint32_t>( buf->height ) );
++
++	wlr_buffer_end_data_ptr_access( buf );
++	return ok;
++}
++
++gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struct wlr_buffer *buf, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb )
++{
++	struct wlr_dmabuf_attributes dmabuf = {0};
++	if ( wlr_buffer_get_dmabuf( buf, &dmabuf ) )
+ 	{
+-		wlr_buffer_end_data_ptr_access( buf );
+-		return nullptr;
++		return vulkan_create_texture_from_dmabuf( &dmabuf, pBackendFb );
+ 	}
+ 
+-	void *dst;
+-	result = g_device.vk.MapMemory( g_device.device(), bufferMemory, 0, VK_WHOLE_SIZE, 0, &dst );
+-	if ( result != VK_SUCCESS )
++	void *src = nullptr;
++	uint32_t drmFormat = 0;
++	size_t stride = 0;
++	if ( !wlr_buffer_begin_data_ptr_access( buf, WLR_BUFFER_DATA_PTR_ACCESS_READ, &src, &drmFormat, &stride ) )
+ 	{
+-		wlr_buffer_end_data_ptr_access( buf );
+ 		return nullptr;
+ 	}
+ 
+-	memcpy( dst, src, stride * height );
+-
+-	g_device.vk.UnmapMemory( g_device.device(), bufferMemory );
+-
+-	wlr_buffer_end_data_ptr_access( buf );
++	uint32_t width = buf->width;
++	uint32_t height = buf->height;
+ 
+ 	gamescope::OwningRc<CVulkanTexture> pTex = new CVulkanTexture();
+ 	CVulkanTexture::createFlags texCreateFlags;
+@@ -4945,19 +5054,15 @@ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struc
+ 	texCreateFlags.bTransferDst = true;
+ 	texCreateFlags.bFlippable = true;
+ 	if ( pTex->BInit( width, height, 1u, drmFormat, texCreateFlags, nullptr, 0, 0, nullptr, pBackendFb ) == false )
++	{
++		wlr_buffer_end_data_ptr_access( buf );
+ 		return nullptr;
++	}
+ 
+-	auto cmdBuffer = g_device.commandBuffer();
+-
+-	cmdBuffer->copyBufferToImage( buffer, 0, stride / DRMFormatGetBPP(drmFormat), pTex);
+-	// TODO: Sync this copyBufferToImage
+-
+-	uint64_t sequence = g_device.submit(std::move(cmdBuffer));
+-
+-	g_device.wait(sequence);
+-
+-	g_device.vk.DestroyBuffer(g_device.device(), buffer, nullptr);
+-	g_device.vk.FreeMemory(g_device.device(), bufferMemory, nullptr);
++	bool ok = vulkan_upload_shm_to_texture( pTex, src, drmFormat, stride, height );
++	wlr_buffer_end_data_ptr_access( buf );
++	if ( !ok )
++		return nullptr;
+ 
+ 	return pTex;
+ }
+diff --git a/src/rendervulkan.hpp b/src/rendervulkan.hpp
+index 3566b3f..81df81d 100644
+--- a/src/rendervulkan.hpp
++++ b/src/rendervulkan.hpp
+@@ -305,6 +305,9 @@ struct FrameInfo_t
+ 	bool bRepeatFrame;
+ 	bool applyOutputColorMgmt; // drm only
+ 	EOTF outputEncodingEOTF;
++	// The SDR shaper + 3D LUT are left to the output (msm DPU): set only when every
++	// layer is SDR and the shader skips its gamma 2.2 LUTs.
++	bool outputLuts;
+ 
+ 	// Maps output space onto the focused window's own space for absolute input.
+ 	// Not the base layer's transform, whose texture may already be upscaled.
+@@ -467,6 +470,7 @@ bool vulkan_make_output();
+ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_dmabuf( struct wlr_dmabuf_attributes *pDMA, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb );
+ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_bits( uint32_t width, uint32_t height, uint32_t contentWidth, uint32_t contentHeight, uint32_t drmFormat, CVulkanTexture::createFlags texCreateFlags, void *bits );
+ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struct wlr_buffer *buf, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb );
++bool vulkan_update_texture_from_wlr_buffer( gamescope::Rc<CVulkanTexture> pTex, struct wlr_buffer *buf );
+ 
+ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pScreenshotTexture, bool partial, gamescope::Rc<CVulkanTexture> pOutputOverride = nullptr, bool increment = true, std::unique_ptr<CVulkanCmdBuffer> pInCommandBuffer = nullptr );
+ void vulkan_wait( uint64_t ulSeqNo, bool bReset );
+@@ -515,6 +519,7 @@ struct gamescope_color_mgmt_t
+ 
+ 	// HDR Display Metadata Override & Tonemapping
+ 	ETonemapOperator hdrTonemapOperator = ETonemapOperator_None;
++	bool bHdrTonemapOperatorSet = false;
+ 	tonemap_info_t hdrTonemapDisplayMetadata = { 0 };
+ 	tonemap_info_t hdrTonemapSourceMetadata = { 0 };
+ 
+diff --git a/src/reshade b/src/reshade
+--- a/src/reshade
++++ b/src/reshade
+@@ -1 +1 @@
+-Subproject commit 696b14cd6006ae9ca174e6164450619ace043283
++Subproject commit 696b14cd6006ae9ca174e6164450619ace043283-dirty
+diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
+index 0c2a768..69408c7 100644
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -30,6 +30,8 @@
+  */
+ 
+ #include "backend.h"
++#include "HDRGamma22.h"
++#include "HDRTonemap.h"
+ #include "gamescope_shared.h"
+ #include "xwayland_ctx.hpp"
+ #include <X11/X.h>
+@@ -164,6 +166,7 @@ static lut3d_t g_tmpLut3d;
+ extern int g_nDynamicRefreshHz;
+ 
+ bool g_bForceHDRSupportDebug = false;
++extern bool g_bAppWantsHDRCached;
+ extern float g_flInternalDisplayBrightnessNits;
+ extern float g_flHDRItmSdrNits;
+ extern float g_flHDRItmTargetNits;
+@@ -332,7 +335,10 @@ static const gamescope_color_mgmt_t k_ScreenshotColorMgmtHDR =
+ // sudo cpupower frequency-set --governor performance
+ 
+ static void
+-create_color_mgmt_luts(const gamescope_color_mgmt_t& newColorMgmt, gamescope_color_mgmt_luts outColorMgmtLuts[ EOTF_Count ])
++create_color_mgmt_luts(
++	const gamescope_color_mgmt_t& newColorMgmt,
++	gamescope_color_mgmt_luts outColorMgmtLuts[ EOTF_Count ],
++	bool bScaleSDRWhite )
+ {
+ 	const displaycolorimetry_t& displayColorimetry = newColorMgmt.displayColorimetry;
+ 	const displaycolorimetry_t& outputEncodingColorimetry = newColorMgmt.outputEncodingColorimetry;
+@@ -370,6 +376,11 @@ create_color_mgmt_luts(const gamescope_color_mgmt_t& newColorMgmt, gamescope_col
+ 				if ( newColorMgmt.outputEncodingEOTF == EOTF_Gamma22 )
+ 				{
+ 					// G22 -> G22. Does not matter what the g22 mult is
++					flGain *= gamescope::Gamma22HdrSDRInputScale(
++						bScaleSDRWhite,
++						newColorMgmt.outputEncodingEOTF,
++						newColorMgmt.flSDROnHDRBrightness,
++						newColorMgmt.flInternalDisplayBrightness );
+ 					tonemapping.g22_luminance = 1.f;
+ 					// xwm_log.infof("G22 -> G22");
+ 				}
+@@ -398,8 +409,18 @@ create_color_mgmt_luts(const gamescope_color_mgmt_t& newColorMgmt, gamescope_col
+ 					tonemap_info_t source = newColorMgmt.hdrTonemapSourceMetadata;
+ 					tonemap_info_t dest = newColorMgmt.hdrTonemapDisplayMetadata;
+ 					// Otherwise, rely on the Vulkan source info and the EDID
+-					// TODO: If source is invalid, use the provided metadata.
+-					// TODO: If hdrTonemapDisplayMetadata is invalid, use the one provided by the display
++					bool bSynthesizedSource = false;
++					if ( !source.BIsValid() && newColorMgmt.appHDRMetadata )
++					{
++						const hdr_metadata_infoframe &infoframe = newColorMgmt.appHDRMetadata->View<hdr_output_metadata>().hdmi_metadata_type1;
++						source = gamescope::AppTonemapSourceInfo(
++							nits_from_u16( infoframe.max_cll ),
++							nits_from_u16( infoframe.max_display_mastering_luminance ) );
++						bSynthesizedSource = source.BIsValid();
++					}
++					if ( !dest.BIsValid() && bSynthesizedSource )
++						dest.flWhitePointNits = newColorMgmt.flInternalDisplayBrightness;
++					const tonemap_info_t destDisplay = dest;
+ 
+ 					// Adjust the source brightness range by the requested HDR input gain
+ 					dest.flBlackPointNits /= flGain;
+@@ -408,7 +429,14 @@ create_color_mgmt_luts(const gamescope_color_mgmt_t& newColorMgmt, gamescope_col
+ 					if ( source.BIsValid() && dest.BIsValid() )
+ 					{
+ 						tonemapping.eOperator = newColorMgmt.hdrTonemapOperator;
+-						tonemapping.eetf2390.init( source, newColorMgmt.hdrTonemapDisplayMetadata );
++						if ( gamescope::ShouldDefaultTonemapOperator(
++							bSynthesizedSource,
++							newColorMgmt.bHdrTonemapOperatorSet,
++							tonemapping.eOperator,
++							source.flWhitePointNits,
++							destDisplay.flWhitePointNits ) )
++							tonemapping.eOperator = ETonemapOperator_EETF2390_Independent;
++						tonemapping.eetf2390.init( source, destDisplay );
+ 					}
+ 					else
+ 					{
+@@ -597,9 +625,16 @@ static CBacklightWatcher g_BacklightWatcher;
+ static void
+ update_color_mgmt()
+ {
++	static bool s_bCurrentScaleSDRWhite = false;
++
+ 	if ( !GetBackend()->GetCurrentConnector() )
+ 		return;
+ 
++	const bool bScaleSDRWhite = gamescope::ShouldScaleGamma22SDRWhite(
++		g_bOutputHDREnabled,
++		g_bAppWantsHDRCached,
++		GetBackend()->GetCurrentConnector()->GetHDRInfo().IsHDRG22() );
++
+ 	GetBackend()->GetCurrentConnector()->GetNativeColorimetry(
+ 		g_bOutputHDREnabled,
+ 		&g_ColorMgmt.pending.displayColorimetry, &g_ColorMgmt.pending.displayEOTF,
+@@ -617,7 +652,11 @@ update_color_mgmt()
+ 	struct timespec t0, t1;
+ #else
+ 	// check if any part of our color mgmt stack is dirty
+-	if ( g_ColorMgmt.pending == g_ColorMgmt.current && g_ColorMgmt.serial != 0 )
++	if ( gamescope::ColorMgmtLutsAreCurrent(
++		g_ColorMgmt.pending == g_ColorMgmt.current,
++		g_ColorMgmt.serial != 0,
++		s_bCurrentScaleSDRWhite,
++		bScaleSDRWhite ) )
+ 		return;
+ #endif
+ 
+@@ -627,7 +666,7 @@ update_color_mgmt()
+ 
+ 	if (g_ColorMgmt.pending.enabled)
+ 	{
+-		create_color_mgmt_luts(g_ColorMgmt.pending, g_ColorMgmtLuts);
++		create_color_mgmt_luts(g_ColorMgmt.pending, g_ColorMgmtLuts, bScaleSDRWhite);
+ 	}
+ 	else
+ 	{
+@@ -661,13 +700,14 @@ update_color_mgmt()
+ 
+ 	g_ColorMgmt.serial = ++s_NextColorMgmtSerial;
+ 	g_ColorMgmt.current = g_ColorMgmt.pending;
++	s_bCurrentScaleSDRWhite = bScaleSDRWhite;
+ }
+ 
+ static void
+ update_screenshot_color_mgmt()
+ {
+-	create_color_mgmt_luts(k_ScreenshotColorMgmt, g_ScreenshotColorMgmtLuts);
+-	create_color_mgmt_luts(k_ScreenshotColorMgmtHDR, g_ScreenshotColorMgmtLutsHDR);
++	create_color_mgmt_luts(k_ScreenshotColorMgmt, g_ScreenshotColorMgmtLuts, false);
++	create_color_mgmt_luts(k_ScreenshotColorMgmtHDR, g_ScreenshotColorMgmtLutsHDR, false);
+ }
+ 
+ bool set_color_sdr_gamut_wideness( float flVal )
+@@ -1249,6 +1289,14 @@ static void _update_app_target_refresh_cycle()
+ 	{
+ 		auto rates = GetBackend()->GetCurrentConnector()->GetValidDynamicRefreshRates();
+ 
++		// A refresh-only request names a rate, not a frame cap: don't double it.
++		if ( !g_nCombinedAppRefreshCycleChangeFPS[ type ] &&
++			std::find( rates.begin(), rates.end(), uint32_t( target_fps ) ) != rates.end() )
++		{
++			g_nDynamicRefreshRate[ type ] = target_fps;
++			return;
++		}
++
+ 		// Find highest mode to do refresh doubling with.
+ 		for ( auto rate = rates.rbegin(); rate != rates.rend(); rate++ )
+ 		{
+@@ -1850,6 +1898,12 @@ import_commit (
+ 
+ 	if ( gamescope::OwningRc<CVulkanTexture> pTexture = s_BufferMemos.LookupVulkanTexture( buf ) )
+ 	{
++		struct wlr_dmabuf_attributes dmabuf = {0};
++		if ( !wlr_buffer_get_dmabuf( buf, &dmabuf ) )
++		{
++			// SHM buffers are uploaded by copy; re-upload on reuse so Xwayland/SHM frames never freeze stale pixels.
++			vulkan_update_texture_from_wlr_buffer( pTexture, buf );
++		}
+ 		// Going from OwningRc -> Rc now.
+ 		commit->vulkanTex = pTexture;
+ 		return commit;
+@@ -3098,6 +3152,16 @@ gamescope::ConVar<bool> cv_paint_external_overlay_plane{ "paint_external_overlay
+ gamescope::ConVar<bool> cv_paint_cursor_plane{ "paint_cursor_plane", true };
+ gamescope::ConVar<bool> cv_paint_mura_plane{ "paint_mura_plane", true };
+ 
++// The DRM backend fills the hidden Steam overlay's slot with a blank layer so
++// showing the overlay does not add a plane, which stutters on some hardware.
++// GAMESCOPE_NO_BLANK_OVERLAY_LAYER=1 frees that plane for devices with too few
++// to fit the app and an external overlay alongside it.
++static bool PaintBlankOverlayPlaceholder()
++{
++	static const bool s_bPaint = !env_to_bool( getenv( "GAMESCOPE_NO_BLANK_OVERLAY_LAYER" ) );
++	return s_bPaint;
++}
++
+ static void
+ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
+ {
+@@ -3170,6 +3234,14 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
+ 	frameInfo.eUpscaleScaler = pFocus->eUpscaleScaler;
+ 	frameInfo.nUpscaleSharpness = pFocus->nUpscaleSharpness;
+ 
++	// With no window a lease companion presents an empty frame to power its output down.
++	if ( g_sDrmLeaseClientSocket && !w )
++	{
++		if ( pConnector )
++			pConnector->Present( &frameInfo, async );
++		return;
++	}
++
+ 	// If the window we'd paint as the base layer is the streaming client,
+ 	// find the video underlay and put it up first in the scenegraph
+ 	if ( cv_paint_primary_plane )
+@@ -3274,7 +3346,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
+ 		nReservedLayers++;
+ 	if ( cv_paint_steam_overlay_plane &&
+ 		 ( ( overlay && overlay->opacity ) ||
+-		   ( !GetBackend()->UsesVulkanSwapchain() && GetBackend()->IsSessionBased() ) ) )
++		   ( !GetBackend()->UsesVulkanSwapchain() && GetBackend()->IsSessionBased() && PaintBlankOverlayPlaceholder() ) ) )
+ 		nReservedLayers++;
+ 	if ( notification && notification->opacity )
+ 		nReservedLayers++;
+@@ -3332,7 +3404,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
+ 			if ( overlay == pFocus->inputFocusWindow && pFocus == GetCurrentMouseFocus() )
+ 				update_touch_scaling( &frameInfo );
+ 		}
+-		else if ( !GetBackend()->UsesVulkanSwapchain() && GetBackend()->IsSessionBased() )
++		else if ( !GetBackend()->UsesVulkanSwapchain() && GetBackend()->IsSessionBased() && PaintBlankOverlayPlaceholder() )
+ 		{
+ 			auto tex = vulkan_get_hacky_blank_texture();
+ 			if ( tex != nullptr && frameInfo.layers.count() < k_nMaxLayers )
+@@ -3496,8 +3568,24 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
+ 		frameInfo.applyOutputColorMgmt = false;
+ 	}
+ 
++	// The output applies the gamma 2.2 shaper + 3D LUT post-blend, so the shader
++	// leaves them unbound and a composited frame is not corrected twice.
++	bool bOutputLUTs = GetBackend()->SupportsOutputLUTs() && GetBackend()->OutputLUTsReady() && !bDoMuraCompensation &&
++		g_ColorMgmt.current.enabled && g_ColorMgmtLuts[EOTF_Gamma22].HasLuts() &&
++		g_ColorMgmt.current.outputEncodingEOTF == EOTF_Gamma22 && g_ColorMgmt.current.displayEOTF == EOTF_Gamma22;
++	for ( int i = 0; i < frameInfo.layers.count(); i++ )
++	{
++		GamescopeAppTextureColorspace eColorspace = frameInfo.layers.get( i ).colorspace;
++		if ( eColorspace != GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB && eColorspace != GAMESCOPE_APP_TEXTURE_COLORSPACE_LINEAR )
++			bOutputLUTs = false;
++	}
++	frameInfo.outputLuts = bOutputLUTs;
++
+ 	for (uint32_t i = 0; i < EOTF_Count; i++)
+ 	{
++		if ( bOutputLUTs && i == EOTF_Gamma22 )
++			continue;
++
+ 		if ( g_ColorMgmtLuts[i].HasLuts() )
+ 		{
+ 			frameInfo.shaperLut[i] = g_ColorMgmtLuts[i].vk_lut1d;
+@@ -3614,6 +3702,17 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
+ 
+ 			frameInfo.outputEncodingEOTF = bHDRScreenshot ? EOTF_PQ : EOTF_Gamma22;
+ 
++			// The output LUTs ran in the DPU, which Vulkan cannot replay; rebind the
++			// gamma 2.2 LUTs so the capture carries them (the present is already done).
++			if ( frameInfo.outputLuts && drmCaptureFormat != DRM_FORMAT_NV12 &&
++				oScreenshotInfo->eScreenshotType == GAMESCOPE_CONTROL_SCREENSHOT_TYPE_SCREEN_BUFFER &&
++				g_ColorMgmtLuts[EOTF_Gamma22].HasLuts() )
++			{
++				frameInfo.shaperLut[EOTF_Gamma22] = g_ColorMgmtLuts[EOTF_Gamma22].vk_lut1d;
++				frameInfo.lut3D[EOTF_Gamma22] = g_ColorMgmtLuts[EOTF_Gamma22].vk_lut3d;
++				frameInfo.outputLuts = false;
++			}
++
+ 			uint32_t uCompositeDebugBackup = g_uCompositeDebug;
+ 
+ 			if ( oScreenshotInfo->eScreenshotType != GAMESCOPE_CONTROL_SCREENSHOT_TYPE_SCREEN_BUFFER )
+@@ -4353,6 +4452,16 @@ static bool win_treat_as_per_window( steamcompmgr_win_t *w, gamescope::VirtualCo
+ static void
+ handle_desktop_window(steamcompmgr_win_t *w);
+ 
++// xdg-shell windows have no X11 id. X resource ids fit in 29 bits, so the
++// top bit marks the ones reported to Steam for them.
++static uint32_t
++steam_window_id( steamcompmgr_win_t *w )
++{
++	if ( w->type == steamcompmgr_win_type_t::XDG )
++		return 0x80000000u | w->xdg().id;
++	return w->xwayland().id;
++}
++
+ static bool
+ pick_primary_focus_and_override(
+ 	focus_t *out,
+@@ -4375,10 +4484,11 @@ pick_primary_focus_and_override(
+ 			{
+ 				for ( steamcompmgr_win_t *focusable_window : vecPossibleFocusWindows )
+ 				{
+-					if ( focusable_window->type != steamcompmgr_win_type_t::XWAYLAND )
++					if ( focusable_window->type != steamcompmgr_win_type_t::XWAYLAND &&
++						focusable_window->type != steamcompmgr_win_type_t::XDG )
+ 						continue;
+ 
+-					if ( focusable_window->xwayland().id == focusControlWindow )
++					if ( steam_window_id( focusable_window ) == focusControlWindow )
+ 					{
+ 						focus = focusable_window;
+ 						localGameFocused = true;
+@@ -4416,6 +4526,23 @@ pick_primary_focus_and_override(
+ found:;
+ 	}
+ 
++	static const uint32_t s_fallbackAppID = []() {
++		const char *e = getenv( "GAMESCOPE_FALLBACK_APPID" );
++		return e ? (uint32_t)strtoul( e, nullptr, 0 ) : 0u;
++	}();
++	if ( !focus && s_fallbackAppID )
++	{
++		for ( steamcompmgr_win_t *fallback_window : vecPossibleFocusWindows )
++		{
++			if ( fallback_window->appID == s_fallbackAppID )
++			{
++				focus = fallback_window;
++				localGameFocused = true;
++				break;
++			}
++		}
++	}
++
+ 	if ( !focus && ( !globalFocus || !controlledFocus ) )
+ 	{
+ 		if ( !vecPossibleFocusWindows.empty() )
+@@ -5164,14 +5291,17 @@ determine_and_apply_focus( global_focus_t *pFocus )
+ 
+ 	for ( steamcompmgr_win_t *focusable_window : vecPossibleFocusWindows )
+ 	{
+-		if ( focusable_window->type != steamcompmgr_win_type_t::XWAYLAND )
++		bool bXdgApp = focusable_window->type == steamcompmgr_win_type_t::XDG &&
++			focusable_window->xdg().surface.mapped && focusable_window->appID != 0;
++
++		if ( focusable_window->type != steamcompmgr_win_type_t::XWAYLAND && !bXdgApp )
+ 			continue;
+ 
+ 		// Exclude windows that are useless (1x1), skip taskbar + pager or override redirect windows
+ 		// from the reported focusable windows to Steam.
+-		if ( win_is_useless( focusable_window ) ||
++		if ( !bXdgApp && ( win_is_useless( focusable_window ) ||
+ 			win_skip_and_not_fullscreen( focusable_window ) ||
+-			focusable_window->xwayland().a.override_redirect )
++			focusable_window->xwayland().a.override_redirect ) )
+ 			continue;
+ 
+ 		unsigned int unAppID = focusable_window->appID;
+@@ -5192,7 +5322,7 @@ determine_and_apply_focus( global_focus_t *pFocus )
+ 		}
+ 
+ 		// list of [window, appid, pid] triplets
+-		focusable_windows.push_back( focusable_window->xwayland().id );
++		focusable_windows.push_back( steam_window_id( focusable_window ) );
+ 		focusable_windows.push_back( focusable_window->appID );
+ 		focusable_windows.push_back( focusable_window->pid );
+ 	}
+@@ -5472,7 +5602,7 @@ determine_and_apply_focus( global_focus_t *pFocus )
+ 
+ 	if ( pFocus->focusWindow )
+ 	{
+-		focusedWindow = (unsigned long)pFocus->focusWindow->id();
++		focusedWindow = steam_window_id( pFocus->focusWindow );
+ 		focusedBaseAppId = pFocus->focusWindow->appID;
+ 		// A focus window does not guarantee an input focus window.
+ 		if ( pFocus->inputFocusWindow )
+@@ -7368,6 +7498,10 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 		g_bForceInternal = !!get_prop( ctx, ctx->root, ctx->atoms.gamescopeDisplayForceInternal, 0 );
+ 		GetBackend()->DirtyState();
+ 	}
++	if ( ev->atom == ctx->atoms.gamescopeCompanionLocked )
++	{
++		drm_lease_set_companion_locked( !!get_prop( ctx, ctx->root, ctx->atoms.gamescopeCompanionLocked, 0 ) );
++	}
+ 	if ( ev->atom == ctx->atoms.gamescopeDisplayModeNudge )
+ 	{
+ 		GetBackend()->DirtyState( true );
+@@ -7430,6 +7564,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 	if ( ev->atom == ctx->atoms.gamescopeHDRTonemapOperator )
+ 	{
+ 		g_ColorMgmt.pending.hdrTonemapOperator = (ETonemapOperator) get_prop( ctx, ctx->root, ctx->atoms.gamescopeHDRTonemapOperator, 0 );
++		g_ColorMgmt.pending.bHdrTonemapOperatorSet = ev->state == PropertyNewValue;
+ 		hasRepaint = true;
+ 	}
+ 
+@@ -7519,6 +7654,14 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 		{
+ 			g_ColorMgmt.pending.outputVirtualWhite.x = santitize_float( bit_cast<float>( user_vec[0] ) );
+ 			g_ColorMgmt.pending.outputVirtualWhite.y = santitize_float( bit_cast<float>( user_vec[1] ) );
++#if defined(__aarch64__)
++			// The ARM64 Steam client packs the pair as one 64-bit element, so only x arrives;
++			// Steam derives the pair from the CIE daylight locus, so y follows from x.
++			// Drop once the client sends both floats (y arrives non-zero).
++			float x = g_ColorMgmt.pending.outputVirtualWhite.x;
++			if ( x >= 0.25f && x <= 0.55f && g_ColorMgmt.pending.outputVirtualWhite.y <= 0.01f )
++				g_ColorMgmt.pending.outputVirtualWhite.y = -3.0f * x * x + 2.87f * x - 0.275f;
++#endif
+ 		}
+ 		else
+ 		{
+@@ -8732,6 +8875,8 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
+ 		else
+ 		{
+ 			fence = newCommit->vulkanTex->memoryFence();
++			if ( fence < 0 )
++				bKnownReady = true;
+ 		}
+ 	}
+ 
+@@ -9187,6 +9332,7 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
+ 
+ 	ctx->atoms.gamescopeDisplayForceInternal = XInternAtom( ctx->dpy, "GAMESCOPE_DISPLAY_FORCE_INTERNAL", false );
+ 	ctx->atoms.gamescopeDisplayModeNudge = XInternAtom( ctx->dpy, "GAMESCOPE_DISPLAY_MODE_NUDGE", false );
++	ctx->atoms.gamescopeCompanionLocked = XInternAtom( ctx->dpy, "GAMESCOPE_COMPANION_LOCKED", false );
+ 
+ 	ctx->atoms.gamescopeDisplayIsExternal = XInternAtom( ctx->dpy, "GAMESCOPE_DISPLAY_IS_EXTERNAL", false );
+ 	ctx->atoms.gamescopeDisplayModeListExternal = XInternAtom( ctx->dpy, "GAMESCOPE_DISPLAY_MODE_LIST_EXTERNAL", false );
+diff --git a/src/wlserver.cpp b/src/wlserver.cpp
+index fa4f319..731b17e 100644
+--- a/src/wlserver.cpp
++++ b/src/wlserver.cpp
+@@ -5,11 +5,14 @@
+ #include <stdlib.h>
+ #include <unistd.h>
+ #include <pthread.h>
++#include <signal.h>
+ #include <string.h>
+ #include <poll.h>
+ #include <fcntl.h>
+ #include <xf86drm.h>
+ #include <sys/eventfd.h>
++#include <sys/socket.h>
++#include <sys/un.h>
+ 
+ #include <linux/input-event-codes.h>
+ 
+@@ -52,6 +55,7 @@
+ #include "gamescope-xwayland-protocol.h"
+ #include "gamescope-pipewire-protocol.h"
+ #include "gamescope-control-protocol.h"
++#include "drm-lease-v1-protocol.h"
+ #include "gamescope-private-protocol.h"
+ #include "gamescope-swapchain-protocol.h"
+ #include "presentation-time-protocol.h"
+@@ -534,8 +538,11 @@ static void wlserver_handle_touch_down(struct wl_listener *listener, void *data)
+ 	struct wlserver_touch *touch = wl_container_of( listener, touch, down );
+ 	struct wlr_touch_down_event *event = (struct wlr_touch_down_event *) data;
+ 
+-	if ( touch->bIgnoreWhileLeased && g_nActiveLeaseClients.load() > 0 )
++	if ( touch->bIgnoreWhileLeased )
++	{
++		drm_lease_send_touch( DrmLeaseEventType::Down, event->x, event->y, event->touch_id, event->time_msec );
+ 		return;
++	}
+ 
+ 	wlserver_touch_associate_connector( touch );
+ 	wlserver_touchdown( event->x, event->y, event->touch_id, event->time_msec, touch->connector );
+@@ -546,8 +553,11 @@ static void wlserver_handle_touch_up(struct wl_listener *listener, void *data)
+ 	struct wlserver_touch *touch = wl_container_of( listener, touch, up );
+ 	struct wlr_touch_up_event *event = (struct wlr_touch_up_event *) data;
+ 
+-	if ( touch->bIgnoreWhileLeased && g_nActiveLeaseClients.load() > 0 )
++	if ( touch->bIgnoreWhileLeased )
++	{
++		drm_lease_send_touch( DrmLeaseEventType::Up, 0.0, 0.0, event->touch_id, event->time_msec );
+ 		return;
++	}
+ 
+ 	wlserver_touchup( event->touch_id, event->time_msec );
+ }
+@@ -557,8 +567,11 @@ static void wlserver_handle_touch_motion(struct wl_listener *listener, void *dat
+ 	struct wlserver_touch *touch = wl_container_of( listener, touch, motion );
+ 	struct wlr_touch_motion_event *event = (struct wlr_touch_motion_event *) data;
+ 
+-	if ( touch->bIgnoreWhileLeased && g_nActiveLeaseClients.load() > 0 )
++	if ( touch->bIgnoreWhileLeased )
++	{
++		drm_lease_send_touch( DrmLeaseEventType::Motion, event->x, event->y, event->touch_id, event->time_msec );
+ 		return;
++	}
+ 
+ 	wlserver_touch_associate_connector( touch );
+ 	wlserver_touchmotion( event->x, event->y, event->touch_id, event->time_msec, false, touch->connector );
+@@ -1704,6 +1717,210 @@ static void create_gamescope_control( void )
+ 	wl_global_create( wlserver.display, &gamescope_control_interface, gamescope_control_interface.version, NULL, gamescope_control_bind );
+ }
+ 
++
++////////////////////////
++// wp_drm_lease_device_v1
++////////////////////////
++
++static std::vector<struct wl_resource *> s_pActiveDrmLeases;
++
++struct drm_lease_request_state
++{
++	bool bConnectorRequested = false;
++};
++
++static void drm_lease_handle_destroy( struct wl_client *client, struct wl_resource *resource )
++{
++	wl_resource_destroy( resource );
++}
++
++static const struct wp_drm_lease_v1_interface drm_lease_impl = {
++	.destroy = drm_lease_handle_destroy,
++};
++
++static void drm_lease_resource_destroyed( struct wl_resource *resource )
++{
++	std::unique_lock<std::mutex> grantLock( g_LeaseGrantMutex );
++	if ( std::erase( s_pActiveDrmLeases, resource ) > 0 )
++	{
++		g_nProtocolLeaseHolders.fetch_sub( 1 );
++		int nRemaining = g_nActiveLeaseClients.fetch_sub( 1 ) - 1;
++		if ( nRemaining == 0 )
++			drm_lease_blank();
++		bool bLastProtocolHolder = g_nProtocolLeaseHolders.load() == 0;
++		grantLock.unlock();
++		wl_log.infof( "drm-lease: protocol lease released (%d holders remain)", nRemaining );
++		if ( bLastProtocolHolder )
++			drm_lease_companion_resume();
++	}
++}
++
++static void drm_lease_connector_handle_destroy( struct wl_client *client, struct wl_resource *resource )
++{
++	wl_resource_destroy( resource );
++}
++
++static const struct wp_drm_lease_connector_v1_interface drm_lease_connector_impl = {
++	.destroy = drm_lease_connector_handle_destroy,
++};
++
++static void drm_lease_request_handle_request_connector( struct wl_client *client, struct wl_resource *resource, struct wl_resource *connector )
++{
++	auto *pState = (drm_lease_request_state *)wl_resource_get_user_data( resource );
++
++	if ( pState->bConnectorRequested )
++	{
++		wl_resource_post_error( resource, WP_DRM_LEASE_REQUEST_V1_ERROR_DUPLICATE_CONNECTOR,
++			"connector requested twice" );
++		return;
++	}
++
++	pState->bConnectorRequested = true;
++}
++
++static void drm_lease_request_handle_submit( struct wl_client *client, struct wl_resource *resource, uint32_t id )
++{
++	auto *pState = (drm_lease_request_state *)wl_resource_get_user_data( resource );
++
++	if ( !pState->bConnectorRequested )
++	{
++		wl_resource_post_error( resource, WP_DRM_LEASE_REQUEST_V1_ERROR_EMPTY_LEASE,
++			"lease submitted with no connectors" );
++		return;
++	}
++
++	struct wl_resource *lease = wl_resource_create( client, &wp_drm_lease_v1_interface,
++		wl_resource_get_version( resource ), id );
++	if ( !lease )
++	{
++		wl_client_post_no_memory( client );
++		return;
++	}
++	wl_resource_set_implementation( lease, &drm_lease_impl, NULL, drm_lease_resource_destroyed );
++
++	// The lease has a single holder across both frontends, except that a
++	// yielding socket companion is suspended for a protocol client.
++	bool bGranted = false;
++	{
++		std::unique_lock<std::mutex> grantLock( g_LeaseGrantMutex );
++		bool bFree = g_nActiveLeaseClients.load() == 0;
++		if ( !bFree && g_nProtocolLeaseHolders.load() == 0 )
++		{
++			grantLock.unlock();
++			bFree = drm_lease_companion_suspend( 500 );
++			grantLock.lock();
++			// A companion may have come or gone while the lock was dropped.
++			bFree = bFree && g_nProtocolLeaseHolders.load() == 0 && !drm_lease_companion_active();
++		}
++		if ( bFree )
++		{
++			int nFd = drm_lease_dup_fd();
++			if ( nFd >= 0 )
++			{
++				wp_drm_lease_v1_send_lease_fd( lease, nFd );
++				close( nFd );
++
++				g_nActiveLeaseClients.fetch_add( 1 );
++				g_nProtocolLeaseHolders.fetch_add( 1 );
++				s_pActiveDrmLeases.push_back( lease );
++				bGranted = true;
++			}
++		}
++	}
++
++	if ( bGranted )
++		wl_log.infof( "drm-lease: granted lease to protocol client" );
++
++	if ( !bGranted )
++	{
++		wl_log.infof( "drm-lease: rejecting lease request, lease already held" );
++		wp_drm_lease_v1_send_finished( lease );
++	}
++
++	wl_resource_destroy( resource );
++}
++
++static const struct wp_drm_lease_request_v1_interface drm_lease_request_impl = {
++	.request_connector = drm_lease_request_handle_request_connector,
++	.submit = drm_lease_request_handle_submit,
++};
++
++static void drm_lease_device_handle_create_lease_request( struct wl_client *client, struct wl_resource *resource, uint32_t id )
++{
++	struct wl_resource *request = wl_resource_create( client, &wp_drm_lease_request_v1_interface,
++		wl_resource_get_version( resource ), id );
++	if ( !request )
++	{
++		wl_client_post_no_memory( client );
++		return;
++	}
++
++	wl_resource_set_implementation( request, &drm_lease_request_impl,
++		new drm_lease_request_state(),
++		[]( struct wl_resource *r )
++		{
++			delete (drm_lease_request_state *)wl_resource_get_user_data( r );
++		});
++}
++
++static void drm_lease_device_handle_release( struct wl_client *client, struct wl_resource *resource )
++{
++	wp_drm_lease_device_v1_send_released( resource );
++	wl_resource_destroy( resource );
++}
++
++static const struct wp_drm_lease_device_v1_interface drm_lease_device_impl = {
++	.create_lease_request = drm_lease_device_handle_create_lease_request,
++	.release = drm_lease_device_handle_release,
++};
++
++static void drm_lease_device_bind( struct wl_client *client, void *data, uint32_t version, uint32_t id )
++{
++	struct wl_resource *resource = wl_resource_create( client, &wp_drm_lease_device_v1_interface, version, id );
++	if ( !resource )
++	{
++		wl_client_post_no_memory( client );
++		return;
++	}
++	wl_resource_set_implementation( resource, &drm_lease_device_impl, NULL, NULL );
++
++	int nEnumFd = drm_lease_open_enum_fd();
++	if ( nEnumFd < 0 )
++	{
++		wl_log.errorf_errno( "drm-lease: failed to open KMS node for enumeration" );
++		wl_resource_post_no_memory( resource );
++		return;
++	}
++	wp_drm_lease_device_v1_send_drm_fd( resource, nEnumFd );
++	close( nEnumFd );
++
++	struct wl_resource *connector = wl_resource_create( client, &wp_drm_lease_connector_v1_interface,
++		wl_resource_get_version( resource ), 0 );
++	if ( !connector )
++	{
++		wl_client_post_no_memory( client );
++		return;
++	}
++	wl_resource_set_implementation( connector, &drm_lease_connector_impl, NULL, NULL );
++
++	wp_drm_lease_device_v1_send_connector( resource, connector );
++	wp_drm_lease_connector_v1_send_name( connector, drm_lease_connector_name() );
++	wp_drm_lease_connector_v1_send_description( connector, "Gamescope leased output" );
++	wp_drm_lease_connector_v1_send_connector_id( connector, drm_lease_connector_id() );
++	wp_drm_lease_connector_v1_send_done( connector );
++
++	wp_drm_lease_device_v1_send_done( resource );
++}
++
++static void create_drm_lease_device( void )
++{
++	if ( !drm_lease_available() )
++		return;
++
++	wl_global_create( wlserver.display, &wp_drm_lease_device_v1_interface, 1, NULL, drm_lease_device_bind );
++	wl_log.infof( "drm-lease: exposing wp_drm_lease_device_v1 for connector '%s'", drm_lease_connector_name() );
++}
++
+ ////////////////////////
+ // gamescope_private
+ ////////////////////////
+@@ -1919,9 +2136,167 @@ void wlserver_refresh_cycle( struct wlr_surface *surface, uint64_t refresh_cycle
+ ///////////////////////
+ 
+ #if HAVE_SESSION
++static int g_nDrmLeaseFd = -1;
++static int g_nDrmLeaseSocketFd = -1;
++static struct wl_event_source *g_pDrmLeaseEventSource = nullptr;
++static DrmLeaseEvent g_drmLeaseEvent = {};
++static size_t g_nDrmLeaseEventBytes = 0;
++static std::atomic<bool> g_bDrmLeaseSuspended{ false };
++
++bool drm_lease_client_suspended()
++{
++	return g_bDrmLeaseSuspended.load( std::memory_order_acquire );
++}
++
++static void drm_lease_client_dispatch_event()
++{
++	auto *pConnector = GetBackend()->GetCurrentConnector();
++	switch ( g_drmLeaseEvent.type )
++	{
++		case DrmLeaseEventType::Down:
++			wlserver_touchdown( g_drmLeaseEvent.x, g_drmLeaseEvent.y,
++				g_drmLeaseEvent.touchId, g_drmLeaseEvent.time, pConnector );
++			break;
++		case DrmLeaseEventType::Motion:
++			wlserver_touchmotion( g_drmLeaseEvent.x, g_drmLeaseEvent.y,
++				g_drmLeaseEvent.touchId, g_drmLeaseEvent.time, false, pConnector );
++			break;
++		case DrmLeaseEventType::Up:
++			wlserver_touchup( g_drmLeaseEvent.touchId, g_drmLeaseEvent.time );
++			break;
++		case DrmLeaseEventType::Suspend:
++			// Same path as losing the VT: stop presenting, re-modeset on resume.
++			g_bDrmLeaseSuspended.store( true, std::memory_order_release );
++			GetBackend()->DirtyState( false, false );
++			if ( drm_lease_client_quiesce() )
++			{
++				send( g_nDrmLeaseSocketFd, "A", 1, MSG_NOSIGNAL );
++				wl_log.infof( "DRM lease suspended by the broker" );
++			}
++			else
++			{
++				// No ack: the broker rejects its client and this companion keeps the lease.
++				g_bDrmLeaseSuspended.store( false, std::memory_order_release );
++				GetBackend()->DirtyState( true, true );
++			}
++			break;
++		case DrmLeaseEventType::Resume:
++			g_bDrmLeaseSuspended.store( false, std::memory_order_release );
++			GetBackend()->DirtyState( true, true );
++			wl_log.infof( "DRM lease resumed by the broker" );
++			break;
++		case DrmLeaseEventType::Sleep:
++		case DrmLeaseEventType::Wake:
++			drm_sleep_screen( gamescope::GAMESCOPE_SCREEN_TYPE_INTERNAL,
++				g_drmLeaseEvent.type == DrmLeaseEventType::Sleep );
++			break;
++	}
++}
++
++static int drm_lease_client_disconnected()
++{
++	wl_log.errorf( "DRM lease broker disconnected" );
++	raise( SIGTERM );
++	return 0;
++}
++
++static int drm_lease_client_event( int fd, uint32_t mask, void * )
++{
++	if ( mask & ( WL_EVENT_HANGUP | WL_EVENT_ERROR ) )
++		return drm_lease_client_disconnected();
++
++	while ( true )
++	{
++		char *pWrite = reinterpret_cast<char *>( &g_drmLeaseEvent ) + g_nDrmLeaseEventBytes;
++		ssize_t nRead = recv( fd, pWrite, sizeof( g_drmLeaseEvent ) - g_nDrmLeaseEventBytes, MSG_DONTWAIT );
++		if ( nRead > 0 )
++		{
++			g_nDrmLeaseEventBytes += nRead;
++			if ( g_nDrmLeaseEventBytes != sizeof( g_drmLeaseEvent ) )
++				continue;
++			drm_lease_client_dispatch_event();
++			g_nDrmLeaseEventBytes = 0;
++			continue;
++		}
++		if ( nRead == 0 )
++			return drm_lease_client_disconnected();
++		if ( errno == EINTR )
++			continue;
++		if ( errno == EAGAIN || errno == EWOULDBLOCK )
++			return 0;
++		return drm_lease_client_disconnected();
++	}
++}
++
++static int drm_lease_client_open()
++{
++	int nSocketFd = socket( AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0 );
++	if ( nSocketFd < 0 )
++	{
++		wl_log.errorf_errno( "DRM lease socket creation failed" );
++		return -1;
++	}
++
++	int nLeaseFd = -1;
++	auto Fail = [&]( const char *pszMessage )
++	{
++		wl_log.errorf( "%s", pszMessage );
++		if ( nLeaseFd >= 0 )
++			close( nLeaseFd );
++		close( nSocketFd );
++		return -1;
++	};
++	struct sockaddr_un addr = { .sun_family = AF_UNIX };
++	if ( strlen( g_sDrmLeaseClientSocket ) >= sizeof( addr.sun_path ) )
++		return Fail( "DRM lease socket path is too long" );
++	strcpy( addr.sun_path, g_sDrmLeaseClientSocket );
++	if ( connect( nSocketFd, reinterpret_cast<struct sockaddr *>( &addr ), sizeof( addr ) ) < 0 )
++		return Fail( "Could not connect to DRM lease broker" );
++
++	char data = 0;
++	struct iovec iov = { .iov_base = &data, .iov_len = 1 };
++	char control[ CMSG_SPACE( sizeof(int) ) ] = {};
++	struct msghdr msg = {
++		.msg_iov = &iov,
++		.msg_iovlen = 1,
++		.msg_control = control,
++		.msg_controllen = sizeof( control ),
++	};
++	if ( recvmsg( nSocketFd, &msg, MSG_CMSG_CLOEXEC ) != 1 )
++		return Fail( "Could not receive DRM lease" );
++	if ( data == 'B' )
++		return Fail( "DRM lease is busy" );
++	if ( data != 'L' )
++		return Fail( "DRM lease broker returned an invalid response" );
++
++	struct cmsghdr *cmsg = CMSG_FIRSTHDR( &msg );
++	if ( !cmsg || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS )
++		return Fail( "DRM lease broker returned no file descriptor" );
++	memcpy( &nLeaseFd, CMSG_DATA( cmsg ), sizeof( nLeaseFd ) );
++	if ( send( nSocketFd, "I", 1, MSG_NOSIGNAL ) != 1 )
++		return Fail( "Could not request DRM lease touch input" );
++	if ( g_bDrmLeaseYield && send( nSocketFd, "Y", 1, MSG_NOSIGNAL ) != 1 )
++		return Fail( "Could not declare the DRM lease yielding" );
++
++	int nFlags = fcntl( nSocketFd, F_GETFL );
++	if ( nFlags < 0 || fcntl( nSocketFd, F_SETFL, nFlags | O_NONBLOCK ) < 0 )
++		return Fail( "Could not make DRM lease socket nonblocking" );
++	g_pDrmLeaseEventSource = wl_event_loop_add_fd( wlserver.event_loop, nSocketFd,
++		WL_EVENT_READABLE | WL_EVENT_HANGUP | WL_EVENT_ERROR, drm_lease_client_event, nullptr );
++	if ( !g_pDrmLeaseEventSource )
++		return Fail( "Could not monitor DRM lease socket" );
++
++	g_nDrmLeaseFd = nLeaseFd;
++	g_nDrmLeaseSocketFd = nSocketFd;
++	wl_log.infof( "Using DRM lease from '%s'", g_sDrmLeaseClientSocket );
++	return g_nDrmLeaseFd;
++}
++
+ bool wlsession_active()
+ {
+-	return wlserver.wlr.session->active;
++	if ( g_sDrmLeaseClientSocket )
++		return !drm_lease_client_suspended();
++	return !wlserver.wlr.session || wlserver.wlr.session->active;
+ }
+ 
+ static void handle_session_active( struct wl_listener *listener, void *data )
+@@ -2025,7 +2400,7 @@ bool wlsession_init( void ) {
+ 	wlserver_set_output_info( &output_info );
+ 
+ #if HAVE_SESSION
+-	if ( !GetBackend()->IsSessionBased() )
++	if ( !GetBackend()->IsSessionBased() || g_sDrmLeaseClientSocket )
+ 	{
+ 		s_bInitted = true;
+ 		return true;
+@@ -2058,6 +2433,9 @@ static void kms_device_handle_change( struct wl_listener *listener, void *data )
+ }
+ 
+ int wlsession_open_kms( const char *device_name ) {
++	if ( g_sDrmLeaseClientSocket )
++		return drm_lease_client_open();
++
+ 	if ( device_name != nullptr )
+ 	{
+ 		wlserver.wlr.device = wlr_session_open_file( wlserver.wlr.session, device_name );
+@@ -2087,6 +2465,20 @@ int wlsession_open_kms( const char *device_name ) {
+ 
+ void wlsession_close_kms()
+ {
++	if ( g_sDrmLeaseClientSocket )
++	{
++		if ( g_pDrmLeaseEventSource )
++			wl_event_source_remove( g_pDrmLeaseEventSource );
++		if ( g_nDrmLeaseFd >= 0 )
++			close( g_nDrmLeaseFd );
++		if ( g_nDrmLeaseSocketFd >= 0 )
++			close( g_nDrmLeaseSocketFd );
++		g_pDrmLeaseEventSource = nullptr;
++		g_nDrmLeaseFd = -1;
++		g_nDrmLeaseSocketFd = -1;
++		return;
++	}
++
+ 	if ( wlserver.wlr.device )
+ 	{
+ 		wl_list_remove( &wlserver.wlr.device_change_listener.link );
+@@ -2250,6 +2642,7 @@ wlserver_xdg_surface_info* waylandy_type_surface_new(struct wl_client *client, s
+ 	{
+ 		pid_t nPid = 0;
+ 		wl_client_get_credentials( client, &nPid, nullptr, nullptr );
++		window->pid = nPid;
+ 		window->appID = gamescope::Process::GetAppIdFromPid( nPid );
+ 	}
+ 	window->_window_types.emplace<steamcompmgr_xdg_win_t>();
+@@ -2407,7 +2800,7 @@ bool wlserver_init( void ) {
+ 
+ 	wl_signal_add( &wlserver.wlr.multi_backend->events.new_input, &new_input_listener );
+ 
+-	if ( GetBackend()->IsSessionBased() )
++	if ( wlserver.wlr.session )
+ 	{
+ #if HAVE_DRM
+ 		wlserver.wlr.libinput_backend = wlr_libinput_backend_create( wlserver.wlr.session );
+@@ -2462,6 +2855,8 @@ bool wlserver_init( void ) {
+ 
+ 	create_gamescope_control();
+ 
++	create_drm_lease_device();
++
+ 	create_gamescope_private();
+ 
+ 	create_presentation_time();
+@@ -3589,7 +3984,9 @@ void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool
+ 		trackpad_dx = tx - wlserver.mouse_surface_cursorx;
+ 		trackpad_dy = ty - wlserver.mouse_surface_cursory;
+ 
+-		gamescope::TouchClickMode eMode = GetBackend()->GetTouchClickMode();
++		// A touch keeps the mode it went down with.
++		gamescope::TouchClickMode eMode = wlserver.touch_down_ids.count( touch_id ) ?
++			gamescope::TouchClickModes::Passthrough : GetBackend()->GetTouchClickMode();
+ 
+ 		if ( eMode == gamescope::TouchClickModes::Passthrough )
+ 		{
+@@ -3695,6 +4092,11 @@ void wlserver_touchdown( double x, double y, int touch_id, uint32_t time, gamesc
+ 
+ 		gamescope::TouchClickMode eMode = GetBackend()->GetTouchClickMode();
+ 
++		// Steam emulates a pointer for X11 windows; an xdg-shell window reads wl_touch itself.
++		if ( eMode != gamescope::TouchClickModes::Disabled &&
++		     get_wl_surface_info( wlserver.mouse_focus_surface )->xdg_surface )
++			eMode = gamescope::TouchClickModes::Passthrough;
++
+ 		if ( eMode == gamescope::TouchClickModes::Passthrough )
+ 		{
+ 			double sx = tx, sy = ty;
+diff --git a/src/xwayland_ctx.hpp b/src/xwayland_ctx.hpp
+index 2bb4531..4dd8198 100644
+--- a/src/xwayland_ctx.hpp
++++ b/src/xwayland_ctx.hpp
+@@ -192,6 +192,7 @@ struct xwayland_ctx_t final : public gamescope::IWaitable
+ 
+ 		Atom gamescopeAllowTearing;
+ 		Atom gamescopeDisplayForceInternal;
++		Atom gamescopeCompanionLocked;
+ 		Atom gamescopeDisplayModeNudge;
+ 
+ 		Atom gamescopeDisplayIsExternal;
+diff --git a/subprojects/libdisplay-info b/subprojects/libdisplay-info
+--- a/subprojects/libdisplay-info
++++ b/subprojects/libdisplay-info
+@@ -1 +1 @@
+-Subproject commit c67a3e9bedb05ab61c7443704a1a107e76254595
++Subproject commit c67a3e9bedb05ab61c7443704a1a107e76254595-dirty
+diff --git a/subprojects/libliftoff b/subprojects/libliftoff
+--- a/subprojects/libliftoff
++++ b/subprojects/libliftoff
+@@ -1 +1 @@
+-Subproject commit 8b08dc1c14fd019cc90ddabe34ad16596b0691f4
++Subproject commit 8b08dc1c14fd019cc90ddabe34ad16596b0691f4-dirty
+diff --git a/subprojects/openvr b/subprojects/openvr
+--- a/subprojects/openvr
++++ b/subprojects/openvr
+@@ -1 +1 @@
+-Subproject commit ff87f683f41fe26cc9353dd9d9d7028357fd8e1a
++Subproject commit ff87f683f41fe26cc9353dd9d9d7028357fd8e1a-dirty
+diff --git a/subprojects/vkroots b/subprojects/vkroots
+--- a/subprojects/vkroots
++++ b/subprojects/vkroots
+@@ -1 +1 @@
+-Subproject commit 20733b938267dcac60f6ac105dbb757f9cc8df9c
++Subproject commit 20733b938267dcac60f6ac105dbb757f9cc8df9c-dirty
+diff --git a/subprojects/wlroots b/subprojects/wlroots
+--- a/subprojects/wlroots
++++ b/subprojects/wlroots
+@@ -1 +1 @@
+-Subproject commit d783533489e1f75d6886c2ab5c5960090ef268f8
++Subproject commit d783533489e1f75d6886c2ab5c5960090ef268f8-dirty
+diff --git a/tests/meson.build b/tests/meson.build
+index 83f388b..de4e34d 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -2,15 +2,15 @@ catch2_dep = dependency('catch2-with-main', required: true)
+ 
+ srcdir = '../src'
+ unittest_src = []
+-foreach src : gamescope_core_src + ['Script/Script.cpp', 'convar_script.cpp']
++foreach src : gamescope_core_src + ['Script/Script.cpp', 'convar_script.cpp', 'edid.cpp']
+ 	unittest_src += srcdir / src
+ endforeach
+ 
+ gamescope_tests = executable(
+ 	'gamescope_tests',
+-	unittest_src + ['../src/color_helpers.cpp', 'test_color_helpers.cpp', 'test_convar.cpp', 'test_focus_placement.cpp', 'test_mangoapp_config.cpp', 'test_mangoapp_control.cpp', 'test_mode_list.cpp', 'test_present_timing_schedule.cpp', 'test_process.cpp', 'test_swapchain_wire.cpp', 'test_upscale.cpp', 'test_utils_commit_queue.cpp', 'test_utils_parsers.cpp', 'test_utils_string.cpp', 'test_utils_vblank_schedule.cpp', 'test_vrclient_detect.cpp'] + swapchain_client_src + limiter_client_src + [swapchain_server_header],
++	unittest_src + ['../src/color_helpers.cpp', 'test_color_helpers.cpp', 'test_convar.cpp', 'test_focus_placement.cpp', 'test_mangoapp_config.cpp', 'test_mangoapp_control.cpp', 'test_mode_list.cpp', 'test_present_timing_schedule.cpp', 'test_process.cpp', 'test_swapchain_wire.cpp', 'test_upscale.cpp', 'test_utils_commit_queue.cpp', 'test_utils_parsers.cpp', 'test_utils_string.cpp', 'test_utils_vblank_schedule.cpp', 'test_vrclient_detect.cpp', 'test_edid.cpp', 'test_display_lookup.cpp', 'test_drm_composition.cpp', 'test_client_format_policy.cpp'] + swapchain_client_src + limiter_client_src + [swapchain_server_header],
+ 	include_directories: [srcdir, sol2_include],
+-	dependencies: [catch2_dep, luajit_dep, cap_dep, drm_dep, glm_dep, vulkan_dep, wlroots_dep, dep_wayland, wayland_server],
++	dependencies: [catch2_dep, luajit_dep, cap_dep, displayinfo_dep, drm_dep, glm_dep, vulkan_dep, wlroots_dep, dep_wayland, wayland_server],
+ 	cpp_args: gamescope_cpp_args,
+ )
+ 
+@@ -41,3 +41,11 @@ if get_option('enable_gamescope_wsi_layer')
+ 	test('present_timing', present_timing_layer_tests, args: ['[present_timing]'])
+ 	test('present_timing_layer', present_timing_layer_tests, args: ['[present_timing_layer]'])
+ endif
++
++test_wsi_hdr_surface_formats = executable(
++	'test_wsi_hdr_surface_formats',
++	['test_wsi_hdr_surface_formats.cpp'],
++	include_directories: ['../layer'],
++	dependencies: [catch2_dep, vulkan_dep],
++)
++test('wsi-hdr-surface-formats', gamescope_tests)
+diff --git a/thirdparty/SPIRV-Headers b/thirdparty/SPIRV-Headers
+--- a/thirdparty/SPIRV-Headers
++++ b/thirdparty/SPIRV-Headers
+@@ -1 +1 @@
+-Subproject commit d790ced752b5bfc06b6988baadef6eb2d16bdf96
++Subproject commit d790ced752b5bfc06b6988baadef6eb2d16bdf96-dirty

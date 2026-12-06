@@ -1,0 +1,83 @@
+#!/usr/bin/python3
+"""Inject the reviewed factory WLAN calibration from /run and power Wi-Fi once."""
+import errno
+import os
+from pathlib import Path
+import re
+import select
+import time
+
+boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+nvram = Path('/run/ktr2/nvdata-wifi.bin')
+marker = Path('/run/ktr2-wifi-nvram-injected-' + boot)
+log = Path('/run/ktr2/wifi-nvram-power-' + boot + '.txt')
+if marker.exists():
+    raise SystemExit('NVRAM already injected in this boot; refusing duplicate')
+if not nvram.is_file() or nvram.stat().st_size != 6146:
+    raise SystemExit('Factory nvdata record missing or unexpected length')
+if not Path('/dev/wmtWifi').exists():
+    raise SystemExit('WMT character device is absent')
+data = nvram.read_bytes()[:6144]
+if len(data) != 6144:
+    raise SystemExit('Factory NVRAM payload has wrong length')
+marker.write_text(boot + '\n')
+
+fd = os.open('/dev/kmsg', os.O_RDONLY | os.O_NONBLOCK)
+os.lseek(fd, 0, os.SEEK_END)
+poller = select.poll()
+poller.register(fd, select.POLLIN)
+pattern = re.compile(rb'wifi|wlan|wmt|conninfra|consys|soc7|fwdl|hif|pre.cal|firmware|nvram', re.I)
+records = bytearray()
+seen = matched = overruns = 0
+
+def collect(wait_ms=100):
+    global seen, matched, overruns
+    poller.poll(wait_ms)
+    while True:
+        try:
+            record = os.read(fd, 65536)
+        except BlockingIOError:
+            break
+        except OSError as error:
+            if error.errno == errno.EPIPE:
+                overruns += 1
+                continue
+            raise
+        seen += 1
+        message = record.partition(b';')[2]
+        if b'Modules linked in:' not in message and pattern.search(message):
+            records.extend(record)
+            matched += 1
+
+power_errno = 0
+try:
+    wfd = os.open('/dev/wmtWifi', os.O_WRONLY)
+    try:
+        payload = b'WR-BUF:NVRAM' + data
+        written = os.write(wfd, payload)
+        print('NVRAM_WRITE bytes=%d/%d body=6144' % (written, len(payload)), flush=True)
+    finally:
+        os.close(wfd)
+    time.sleep(0.25)
+    collect(0)
+    wfd = os.open('/dev/wmtWifi', os.O_WRONLY)
+    try:
+        written = os.write(wfd, b'1')
+        print('WIFI_POWER_WRITE bytes=%d/1' % written, flush=True)
+    except OSError as error:
+        power_errno = error.errno
+        print('WIFI_POWER_ERROR errno=%d %s' % (error.errno, error.strerror), flush=True)
+    finally:
+        os.close(wfd)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        collect(150)
+        if b'WMT turn on WIFI success' in records:
+            break
+finally:
+    os.close(fd)
+log.write_bytes(records)
+print('KMSG seen=%d matched=%d overruns=%d log=%s' % (seen, matched, overruns, log), flush=True)
+print(records[-40000:].decode('utf-8', 'replace'), flush=True)
+os.system('ip -brief link; iw dev 2>/dev/null || true')
+raise SystemExit(1 if power_errno else 0)

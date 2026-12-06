@@ -1,0 +1,17 @@
+#!/bin/busybox sh
+# BusyBox init supervises this process even if ttyGS0 appears after coldplug.
+# Never configure USB, network interfaces or network daemons here.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+BB=/bin/busybox
+while :; do
+    if [ -f /run/ktr2-rootfs-ready ] && [ -c /dev/ttyGS0 ]; then
+        if /usr/sbin/ktr2-login --check; then
+            # -n fixes the account in our wrapper; it does NOT bypass its password.
+            $BB getty -L -n -i -l /usr/sbin/ktr2-login 115200 ttyGS0 vt100
+        else
+            $BB cat /run/ktr2-rootfs-status > /dev/ttyGS0
+            $BB echo 'ktr2-rootfs: login disabled; provision a private local credential offline.' > /dev/ttyGS0
+        fi
+    fi
+    $BB sleep 5
+done

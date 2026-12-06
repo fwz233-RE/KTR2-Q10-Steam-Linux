@@ -1,0 +1,28 @@
+#!/bin/busybox sh
+# Explicit bounded input-event capture. Boot only enumerates nodes.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+case "${1:-}" in
+    --list)
+        [ -r /proc/bus/input/devices ] || { echo 'Input inventory unavailable' >&2; exit 1; }
+        cat /proc/bus/input/devices
+        printf '%s\n' 'Device nodes:'
+        for device in /dev/input/event*; do
+            [ -c "$device" ] || continue
+            ls -l "$device"
+        done
+        ;;
+    --capture)
+        device="${2:-}"
+        seconds="${3:-10}"
+        case "$device" in /dev/input/event[0-9]*) ;; *) echo 'Use /dev/input/eventN' >&2; exit 2 ;; esac
+        case "$seconds" in ''|*[!0-9]*) echo 'Seconds must be an integer 1..60' >&2; exit 2 ;; esac
+        [ "$seconds" -ge 1 ] && [ "$seconds" -le 60 ] || { echo 'Seconds must be 1..60' >&2; exit 2; }
+        [ -c "$device" ] || { echo 'Input device is absent' >&2; exit 1; }
+        mkdir -p /run/ktr2 || exit 1
+        exec timeout --foreground "$seconds" evtest "$device" > /run/ktr2/input-capture.log 2>&1
+        ;;
+    *)
+        echo 'Usage: ktr2-input-capture --list | --capture /dev/input/eventN [seconds 1..60]' >&2
+        exit 2
+        ;;
+esac

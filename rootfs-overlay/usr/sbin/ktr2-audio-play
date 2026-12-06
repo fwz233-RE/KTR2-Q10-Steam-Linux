@@ -1,0 +1,32 @@
+#!/bin/busybox sh
+# Explicit, finite speaker test. Boot never invokes this script.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# /etc/asound.conf symlinks to /run/ktr2/asound.conf; never set ALSA_CONFIG_PATH
+# to it or ALSA skips /usr/share/alsa/alsa.conf and loses built-in hw/plug PCMs.
+case "${1:-}" in
+    --list)
+        exec aplay -l
+        ;;
+    --test)
+        command -v speaker-test >/dev/null 2>&1 || { echo 'speaker-test unavailable' >&2; exit 1; }
+        mkdir -p /run/ktr2 2>/dev/null || exit 1
+        speaker-test -D default -t sine -f 440 -l 1 > /run/ktr2/audio-play.log 2>&1
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            speaker-test -D hw:0,0 -t sine -f 440 -l 1 >> /run/ktr2/audio-play.log 2>&1
+            rc=$?
+        fi
+        printf 'playback_test_rc=%s\n' "$rc" >> /run/ktr2/audio-play.log
+        exit "$rc"
+        ;;
+    --file)
+        file="${2:-}"
+        case "$file" in /run/*|/tmp/*) ;; *) echo 'Only /run or /tmp audio files are accepted' >&2; exit 2 ;; esac
+        [ -r "$file" ] || { echo 'Audio file is not readable' >&2; exit 2; }
+        exec aplay "$file"
+        ;;
+    *)
+        echo 'Usage: ktr2-audio-play --list | --test | --file /run/file.wav' >&2
+        exit 2
+        ;;
+esac

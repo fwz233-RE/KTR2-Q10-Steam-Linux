@@ -1,0 +1,265 @@
+#!/bin/busybox sh
+# Keep the shell entry point compatible with the offline build syntax check.
+exec /usr/bin/python3 -I - "$@" <<'PY'
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import struct
+import subprocess
+import sys
+
+ROOT_BYTES = 17179869184
+MIN_TAIL_BYTES = 4 * 1024 * 1024 * 1024
+UFS_SYSFS_PREFIX = '/sys/devices/platform/soc/112b0000.ufshci/'
+MOUNT = '/run/media/steam'
+ROOT_LABEL = b'KTR2_LINUX'
+TAIL_LABEL = b'KTR2-STEAM'
+AUTO_FORMAT_MARKER = '/etc/ktr2/auto-format-steam-tail'
+STATUS = '/run/ktr2/steam-storage.status'
+
+
+def require(ok, reason):
+    if not ok:
+        raise RuntimeError(reason)
+
+
+def command(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def safe_dir(path, owner=0, mode=0o755, create=False):
+    if create:
+        try:
+            os.mkdir(path, mode)
+        except FileExistsError:
+            pass
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    info = os.fstat(fd)
+    require(info.st_uid == owner and not info.st_mode & 0o022, 'unsafe-directory:' + path)
+    return fd
+
+
+def mount_at(path):
+    result = subprocess.run(['/usr/bin/findmnt', '--json', '--mountpoint', path,
+                             '--output', 'SOURCE,FSTYPE,OPTIONS,MAJ:MIN'],
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode == 1:
+        return None
+    require(result.returncode == 0, 'findmnt-failed')
+    rows = json.loads(result.stdout)['filesystems']
+    require(len(rows) == 1, 'ambiguous-mount')
+    return rows[0]
+
+
+def discover_userdata_device():
+    root = mount_at('/')
+    require(root is not None and root['fstype'] == 'ext4' and 'ro' in root['options'].split(','),
+            'root-mount-mismatch')
+    source = root.get('source', '')
+    maj_min = root['maj:min']
+    candidates = []
+    if source.startswith('/dev/sd') and '/' not in source[5:]:
+        candidates.append(source)
+    else:
+        for entry in sorted(os.listdir('/sys/class/block')):
+            if not entry.startswith('sd'):
+                continue
+            dev_file = f'/sys/class/block/{entry}/dev'
+            try:
+                if Path(dev_file).read_text().strip() == maj_min:
+                    candidates.append('/dev/' + entry)
+            except OSError:
+                continue
+    require(len(candidates) == 1, 'userdata-device-not-unique')
+    device = candidates[0]
+    name = device[5:]
+    real = os.path.realpath('/sys/class/block/' + name)
+    require(real.startswith(UFS_SYSFS_PREFIX), 'not-internal-ufs')
+    uevent = Path(f'/sys/class/block/{name}/uevent').read_text()
+    require('\nPARTNAME=userdata\n' in ('\n' + uevent + '\n') and '\nDEVTYPE=partition\n' in ('\n' + uevent + '\n'),
+            'not-userdata-partition')
+    info = os.stat(device)
+    require(stat.S_ISBLK(info.st_mode), 'device-not-block')
+    require(f'{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}' == maj_min, 'root-rdev-mismatch')
+    part_bytes = int(command('/usr/sbin/blockdev', '--getsize64', device))
+    require(part_bytes >= ROOT_BYTES + MIN_TAIL_BYTES, 'userdata-too-small')
+    tail_bytes = ((part_bytes - ROOT_BYTES) // 4096) * 4096
+    return device, info.st_rdev, part_bytes, tail_bytes
+
+
+def read_ext4_superblock(path, offset):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        sb = os.pread(fd, 1024, offset + 1024)
+    finally:
+        os.close(fd)
+    if len(sb) != 1024 or sb[56:58] != b'\x53\xef':
+        return None
+    incompat = struct.unpack_from('<I', sb, 96)[0]
+    shift = struct.unpack_from('<I', sb, 24)[0]
+    if shift > 6 or not (incompat & 0x40):
+        return None
+    blocks = struct.unpack_from('<I', sb, 4)[0]
+    if incompat & 0x80:
+        blocks |= struct.unpack_from('<I', sb, 336)[0] << 32
+    fs_bytes = blocks * (1024 << shift)
+    label = sb[120:136].rstrip(b'\0')
+    return {'bytes': fs_bytes, 'label': label}
+
+
+def validate_root_ext4(device):
+    info = read_ext4_superblock(device, 0)
+    require(info is not None, 'root-not-ext4')
+    require(info['bytes'] == ROOT_BYTES, 'root-geometry-mismatch')
+    if info['label']:
+        require(info['label'] == ROOT_LABEL, 'root-label-mismatch')
+
+
+def tail_is_valid_steam_ext4(device, tail_bytes):
+    info = read_ext4_superblock(device, ROOT_BYTES)
+    if info is None:
+        return False
+    return info['label'] == TAIL_LABEL and MIN_TAIL_BYTES <= info['bytes'] <= tail_bytes
+
+
+def inspect_loops(dev_rdev, tail_bytes, mounted_source):
+    loops = json.loads(command('/usr/sbin/losetup', '--json', '--list', '--output',
+                               'NAME,BACK-FILE,OFFSET,SIZELIMIT,RO'))['loopdevices']
+    matching = []
+    for loop in loops:
+        backing = loop['back-file']
+        try:
+            info = os.stat(backing)
+        except OSError:
+            raise RuntimeError('unverifiable-loop-backing')
+        if not stat.S_ISBLK(info.st_mode) or info.st_rdev != dev_rdev:
+            continue
+        require(loop['name'] == mounted_source and int(loop['offset']) == ROOT_BYTES
+                and int(loop['sizelimit']) == tail_bytes and not loop['ro'], 'unexpected-loop-overlap')
+        matching.append(loop['name'])
+    return matching
+
+
+def validate(allow_unformatted=False):
+    device, dev_rdev, part_bytes, tail_bytes = discover_userdata_device()
+    validate_root_ext4(device)
+    tail_ready = tail_is_valid_steam_ext4(device, tail_bytes)
+    if not tail_ready and not allow_unformatted:
+        raise RuntimeError('tail-not-formatted')
+    mounted = mount_at(MOUNT)
+    source = mounted['source'] if mounted else None
+    matching = inspect_loops(dev_rdev, tail_bytes, source)
+    if mounted:
+        require(tail_ready, 'mounted-tail-invalid')
+        require(len(matching) == 1 and mounted['fstype'] == 'ext4'
+                and {'rw', 'nosuid', 'nodev'} <= set(mounted['options'].split(',')), 'tail-mount-mismatch')
+        require(int(command('/usr/sbin/blockdev', '--getsize64', source)) == tail_bytes, 'loop-capacity-mismatch')
+        loopdev = os.stat(source).st_rdev
+        require(mounted['maj:min'] == f'{os.major(loopdev)}:{os.minor(loopdev)}', 'tail-source-mismatch')
+    return device, tail_bytes, source, tail_ready
+
+
+def ensure_root_dir(path, mode=0o755):
+    if not os.path.lexists(path):
+        os.mkdir(path, mode)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        require(info.st_uid in (0, 1000) and not info.st_mode & 0o022, 'unsafe-dir:' + path)
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def directories():
+    ensure_root_dir(MOUNT, 0o755)
+    home = MOUNT + '/home'
+    ensure_root_dir(home, 0o755)
+    ensure_root_dir(MOUNT + '/.ktr2', 0o700)
+    with contextlib.ExitStack() as stack:
+        for path in (home + '/ktr2', MOUNT + '/steamapps'):
+            if not os.path.lexists(path):
+                os.mkdir(path, 0o700)
+                os.chown(path, 1000, 1000, follow_symlinks=False)
+            fd = safe_dir(path, owner=1000)
+            stack.callback(os.close, fd)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setgroups([])
+            os.setgid(1000)
+            os.setuid(1000)
+            os.umask(0o077)
+            os.chdir(home + '/ktr2')
+            for name in ('.local', '.local/share', '.config', '.cache', '.cache/mesa_shader_cache', '.steam'):
+                fd = safe_dir(name, owner=1000, mode=0o700, create=True)
+                os.close(fd)
+            os._exit(0)
+        except Exception:
+            os._exit(1)
+    require(os.waitpid(pid, 0)[1] == 0, 'user-directories-failed')
+
+
+def main():
+    require(os.geteuid() == 0, 'not-root')
+    args = sys.argv[1:]
+    require(args in ([], ['--check'], ['--format-tail']), 'invalid-arguments')
+    for path in ('/run', '/run/ktr2'):
+        os.close(safe_dir(path, create=True))
+    lockfd = os.open('/run/ktr2/steam-storage.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    require(stat.S_ISREG(os.fstat(lockfd).st_mode) and os.fstat(lockfd).st_uid == 0, 'unsafe-lock')
+    fcntl.flock(lockfd, fcntl.LOCK_EX)
+
+    allow_format = (args == ['--format-tail']) or (args == [] and os.path.isfile(AUTO_FORMAT_MARKER))
+    device, tail_bytes, source, tail_ready = validate(allow_unformatted=allow_format)
+    if args == ['--check']:
+        require(source is not None, 'tail-not-mounted')
+        return
+
+    for path in ('/run/media', MOUNT):
+        if path == MOUNT and source:
+            continue
+        fd = safe_dir(path, mode=0o755, create=True)
+        if path == '/run/media':
+            os.fchmod(fd, 0o755)
+        os.close(fd)
+
+    owned_loop = None
+    owned_mount = False
+    formatted = False
+    try:
+        if source is None:
+            owned_loop = command('/usr/sbin/losetup', '--find', '--show', '--offset', str(ROOT_BYTES),
+                                 '--sizelimit', str(tail_bytes), device)
+            require(owned_loop.startswith('/dev/loop') and '\n' not in owned_loop, 'invalid-loop-result')
+            if not tail_ready:
+                require(allow_format, 'tail-not-formatted')
+                subprocess.run(['/usr/sbin/mkfs.ext4', '-q', '-F', '-L', 'KTR2-STEAM', owned_loop], check=True)
+                require(tail_is_valid_steam_ext4(device, tail_bytes), 'tail-format-verify-failed')
+                formatted = True
+            subprocess.run(['/bin/mount', '-t', 'ext4', '-o', 'noatime,nosuid,nodev', owned_loop, MOUNT], check=True)
+            owned_mount = True
+            _, _, check_source, _ = validate(allow_unformatted=False)
+            require(check_source == owned_loop, 'created-mount-mismatch')
+        directories()
+    except BaseException:
+        if owned_mount:
+            subprocess.run(['/bin/umount', MOUNT], check=False)
+        if owned_loop:
+            subprocess.run(['/usr/sbin/losetup', '--detach', owned_loop], check=False)
+        raise
+    Path(STATUS).write_text(
+        f'state=mounted mountpoint={MOUNT} device={device} tail_bytes={tail_bytes} formatted={int(formatted)}\n'
+    )
+
+
+try:
+    main()
+except Exception as error:
+    print('steam-storage: ' + str(error), file=sys.stderr)
+    sys.exit(1)
+PY

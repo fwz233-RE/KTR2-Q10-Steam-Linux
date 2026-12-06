@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Migrate legacy wpa_supplicant.conf networks into NetworkManager keyfiles."""
+import glob
+import os
+import re
+import uuid
+
+WPA_CANDIDATES = [
+    "/run/media/steam/.ktr2/wpa_supplicant.conf",
+    "/run/ktr2/wpa_supplicant.conf",
+    "/etc/ktr2/wpa_supplicant.conf",
+]
+NM_CONN_DIR = "/etc/NetworkManager/system-connections"
+
+
+def parse_wpa(path):
+    txt = open(path, "r", errors="ignore").read()
+    nets = []
+    for block in re.findall(r"network\s*=\s*\{([^}]*)\}", txt, re.S):
+        m_ssid = re.search(r'ssid\s*=\s*"([^"]+)"', block)
+        if not m_ssid:
+            continue
+        ssid = m_ssid.group(1)
+        m_psk_q = re.search(r'psk\s*=\s*"([^"]+)"', block)
+        m_psk_raw = re.search(r"psk\s*=\s*([0-9a-fA-F]{64})\b", block)
+        psk = m_psk_q.group(1) if m_psk_q else (m_psk_raw.group(1) if m_psk_raw else "")
+        nets.append((ssid, psk))
+    return nets
+
+
+def existing_ssids():
+    found = set()
+    for p in glob.glob(os.path.join(NM_CONN_DIR, "*.nmconnection")):
+        try:
+            for line in open(p, "r", errors="ignore"):
+                if line.startswith("ssid="):
+                    found.add(line.split("=", 1)[1].strip())
+        except Exception:
+            pass
+    return found
+
+
+def main():
+    os.makedirs(NM_CONN_DIR, mode=0o700, exist_ok=True)
+    seen = existing_ssids()
+    for cand in WPA_CANDIDATES:
+        if not os.path.isfile(cand):
+            continue
+        for ssid, psk in parse_wpa(cand):
+            if ssid in seen:
+                continue
+            safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", ssid).strip("_") or "wifi"
+            out = os.path.join(NM_CONN_DIR, f"{safe}.nmconnection")
+            cid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"ktr2-wifi-{ssid}"))
+            lines = [
+                "[connection]",
+                f"id={ssid}",
+                f"uuid={cid}",
+                "type=wifi",
+                "autoconnect=true",
+                "",
+                "[wifi]",
+                "mode=infrastructure",
+                f"ssid={ssid}",
+                "",
+            ]
+            if psk:
+                lines += [
+                    "[wifi-security]",
+                    "key-mgmt=wpa-psk",
+                    f"psk={psk}",
+                    "",
+                ]
+            lines += [
+                "[ipv4]",
+                "method=auto",
+                "",
+                "[ipv6]",
+                "addr-gen-mode=default",
+                "method=auto",
+                "",
+            ]
+            fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write("\n".join(lines))
+            os.chmod(out, 0o600)
+            seen.add(ssid)
+            print(f"migrated ssid={ssid} -> {out}")
+
+
+if __name__ == "__main__":
+    main()

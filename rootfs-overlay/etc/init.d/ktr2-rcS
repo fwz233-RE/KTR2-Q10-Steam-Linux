@@ -1,0 +1,1388 @@
+#!/bin/busybox sh
+# Root remains read-only. Runtime state, logs and service sockets live in tmpfs.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+BB=/bin/busybox
+umask 077
+
+# Fail closed if bootstrap did not hand over a read-only root and tmpfs /run.
+$BB awk '$2 == "/" && $4 ~ /(^|,)ro(,|$)/ {root=1}
+    $2 == "/run" && $3 == "tmpfs" {run=1}
+    END {exit !(root && run)}' /proc/mounts || exit 1
+$BB rm -f /run/ktr2-rootfs-ready
+$BB mkdir -p /run/ktr2 /run/ktr2/dhcp /run/ktr2/NetworkManager /run/ktr2/upower /run/dbus /run/udev/data /run/lock /run/log /run/wpa_supplicant || exit 1
+$BB chmod 0755 /run/ktr2 /run/ktr2/dhcp /run/ktr2/NetworkManager /run/ktr2/upower /run/dbus /run/udev /run/udev/data /run/wpa_supplicant || true
+$BB mount -t tmpfs -o mode=1777,nosuid,nodev,size=512m tmpfs /tmp || exit 1
+$BB mkdir -p /dev/shm || true
+if ! $BB awk '$2 == "/dev/shm" && $3 == "tmpfs" {ok=1} END {exit !ok}' /proc/mounts; then
+    $BB mount -t tmpfs -o mode=1777,nosuid,nodev,size=1024m tmpfs /dev/shm || true
+else
+    $BB mount -o remount,size=1024m /dev/shm 2>/dev/null || true
+fi
+$BB mount --bind /run/log /var/log || exit 1
+# Bring up loopback (127.0.0.1) so Steam WebUI transport and local IPC work.
+ip link set lo up 2>/dev/null || true
+[ -d /var/lib/dhcp ] && $BB mount --bind /run/ktr2/dhcp /var/lib/dhcp || true
+[ -d /var/tmp ] && $BB mount --bind /tmp /var/tmp || true
+# Seed writable resolv.conf in tmpfs (/etc/resolv.conf symlinks here so dhclient never gets EROFS).
+$BB printf 'nameserver 223.5.5.5\nnameserver 1.1.1.1\n' > /run/ktr2/resolv.conf
+$BB chmod 0644 /run/ktr2/resolv.conf
+$BB touch /run/utmp /var/log/wtmp /var/log/lastlog || exit 1
+$BB chmod 0644 /run/utmp /var/log/wtmp /var/log/lastlog || exit 1
+
+# The only interactive account has an ephemeral home, never a writable root.
+if [ "$($BB cat /etc/ktr2-local-login)" = ktr2 ]; then
+    $BB mkdir -p /run/home/ktr2 || exit 1
+    $BB chmod 0755 /run/home || exit 1
+    $BB chown 1000:1000 /run/home/ktr2 || exit 1
+    $BB chmod 0700 /run/home/ktr2 || exit 1
+fi
+$BB hostname ktr2-linux
+
+status_dir=/run/ktr2
+status() {
+    # Status files are deliberately plain, volatile and independently readable.
+    name="$1"
+    shift
+    $BB printf '%s\n' "$*" > "$status_dir/$name.status"
+    $BB chmod 0644 "$status_dir/$name.status"
+}
+
+# Load staged modules with a userspace timeout. The early initramfs already
+# supervises the board-critical closure; this loop is only for optional USB
+# peripherals and never gates rootfs readiness.
+load_optional_module() {
+    module="$1"
+    log="$status_dir/modules.log"
+    modprobe "$module" >> "$log" 2>&1 &
+    child=$!
+    ticks=0
+    while $BB kill -0 "$child" 2>/dev/null; do
+        [ "$ticks" -ge 8 ] && {
+            $BB printf 'timeout module=%s timeout_s=8\n' "$module" >> "$log"
+            $BB kill -KILL "$child" 2>/dev/null || true
+            return 124
+        }
+        $BB sleep 1
+        ticks=$((ticks + 1))
+    done
+    if wait "$child" 2>/dev/null; then
+        $BB printf 'loaded module=%s\n' "$module" >> "$log"
+        return 0
+    fi
+    $BB printf 'failed module=%s\n' "$module" >> "$log"
+    return 1
+}
+
+if [ -d /lib/modules ] && [ -r /etc/ktr2-modules ] && command -v modprobe >/dev/null 2>&1; then
+    running_release="$($BB uname -r 2>/dev/null)"
+    if [ -d "/lib/modules/$running_release" ]; then
+        : > "$status_dir/modules.log"
+        while IFS= read -r module; do
+            case "$module" in
+                ''|\#*|*[!A-Za-z0-9_-]*) continue ;;
+            esac
+            load_optional_module "$module" || true
+        done < /etc/ktr2-modules
+    else
+        $BB printf 'skipped staged modules: no tree for kernel %s\n' "$running_release" > "$status_dir/modules.log"
+    fi
+else
+    $BB printf 'no optional rootfs module tree or modprobe\n' > "$status_dir/modules.log"
+fi
+
+# The stock kernel has no devtmpfs. Bootstrap supplies tmpfs /dev and mdev
+# creates nodes for every device already registered by the kernel.
+$BB mdev -s
+# Keep reviewed UID/GID device permissions stable after the coldplug grant below;
+# a periodic mdev rescan would reset them to the generic 0600 rule.
+
+# Sync wall clock from PMIC hardware RTC if rtc-mt6685 registered /dev/rtc0.
+if [ -c /dev/rtc0 ] && command -v hwclock >/dev/null 2>&1; then
+    hwclock -s -u >> "$status_dir/modules.log" 2>&1 || true
+fi
+
+# Start the userspace MT6375 fuel gauge daemon so /sys/class/power_supply/battery/capacity
+# reports real SOC (using factory DT OCV tables + hardware coulomb counter + PMIC RTC)
+# before UPower and Steam read battery status.
+if [ -x /usr/sbin/ktr2-battery-daemon ] && [ -e /sys/class/power_supply/battery/uisoc ]; then
+    /usr/sbin/ktr2-battery-daemon > "$status_dir/battery-daemon.log" 2>&1 &
+fi
+
+# Configure compressed ZRAM swap (3 GiB) for 6 GB RAM headroom (Steam CEF + gamescope + PanVK).
+setup_zram_swap() {
+    [ -d /sys/block/zram0 ] || return 1
+    [ -b /dev/zram0 ] || $BB mdev -s >/dev/null 2>&1 || true
+    [ -b /dev/zram0 ] || return 1
+    if [ -w /sys/block/zram0/comp_algorithm ]; then
+        for algo in lz4 lzo-rle lzo; do
+            if $BB grep -qw "$algo" /sys/block/zram0/comp_algorithm 2>/dev/null; then
+                $BB printf '%s' "$algo" > /sys/block/zram0/comp_algorithm 2>/dev/null && break
+            fi
+        done
+    fi
+    $BB printf '%s' 3221225472 > /sys/block/zram0/disksize 2>/dev/null || return 1
+    /sbin/mkswap /dev/zram0 >> "$status_dir/memory.log" 2>&1 || return 1
+    /sbin/swapon -p 100 /dev/zram0 >> "$status_dir/memory.log" 2>&1 || return 1
+    [ -w /proc/sys/vm/swappiness ] && $BB printf '60' > /proc/sys/vm/swappiness 2>/dev/null || true
+    [ -w /proc/sys/vm/vfs_cache_pressure ] && $BB printf '50' > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
+    [ -w /sys/kernel/mm/transparent_hugepage/shmem_enabled ] && $BB printf 'advise' > /sys/kernel/mm/transparent_hugepage/shmem_enabled 2>/dev/null || true
+    status memory "zram=3GiB priority=100"
+    return 0
+}
+setup_zram_swap || status memory "zram=unavailable"
+
+# Mount the reviewed writable Steam tail (and auto-format on first boot if opted in).
+if [ -x /usr/sbin/ktr2-steam-storage ]; then
+    /usr/sbin/ktr2-steam-storage >> "$status_dir/steam-storage.log" 2>&1 || true
+fi
+
+# Wire persistent NetworkManager connections and BlueZ pairings under the writable
+# Steam tail (falling back to volatile tmpfs if the tail is not mounted) so Wi-Fi
+# credentials and Bluetooth pairings survive reboots even while / stays read-only.
+if $BB grep -q '^state=mounted ' "$status_dir/steam-storage.status" 2>/dev/null && [ -d /run/media/steam/.ktr2 ]; then
+    $BB mkdir -p /run/media/steam/.ktr2/NetworkManager/system-connections /run/media/steam/.ktr2/bluetooth || true
+    $BB chmod 0700 /run/media/steam/.ktr2/NetworkManager/system-connections /run/media/steam/.ktr2/bluetooth || true
+    $BB ln -sfn /run/media/steam/.ktr2/NetworkManager/system-connections /run/ktr2/nm-connections || true
+    $BB ln -sfn /run/media/steam/.ktr2/bluetooth /run/ktr2/bluetooth || true
+else
+    $BB mkdir -p /run/ktr2/nm-connections /run/ktr2/bluetooth || true
+    $BB chmod 0700 /run/ktr2/nm-connections /run/ktr2/bluetooth || true
+fi
+
+# Tune responsive CPU big-core floor (1.2 GHz on A78) and GPU DVFS ramp window
+# so touch/scroll bursts wake clocks immediately without 500 ms cold-start lag.
+if [ -w /sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq ]; then
+    $BB printf '1200000' > /sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq 2>/dev/null || true
+fi
+if [ -w /sys/kernel/ged/hal/loading_window_size ]; then
+    $BB printf '2' > /sys/kernel/ged/hal/loading_window_size 2>/dev/null || true
+fi
+# Enable Transparent Huge Pages in madvise mode (zero compaction stalls) so V8
+# and Chromium heaps can use 2 MiB pages without synchronous defrag pauses.
+if [ -w /sys/kernel/mm/transparent_hugepage/enabled ]; then
+    $BB printf 'madvise' > /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
+fi
+if [ -w /sys/kernel/mm/transparent_hugepage/defrag ]; then
+    $BB printf 'never' > /sys/kernel/mm/transparent_hugepage/defrag 2>/dev/null || true
+fi
+# 4x faster PELT load tracking (8 ms half-life) and zero-readahead ZRAM paging.
+if [ -w /proc/sys/kernel/sched_pelt_multiplier ]; then
+    $BB printf '4' > /proc/sys/kernel/sched_pelt_multiplier 2>/dev/null || true
+fi
+[ -w /proc/sys/vm/page-cluster ] && $BB printf '0' > /proc/sys/vm/page-cluster 2>/dev/null || true
+[ -w /proc/sys/vm/vfs_cache_pressure ] && $BB printf '50' > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
+# Raise vm.max_map_count for Proton/FEX/DXVK games (SteamOS standard) and expose /dev/fuse to UID 1000.
+[ -w /proc/sys/vm/max_map_count ] && $BB printf '2147483642' > /proc/sys/vm/max_map_count 2>/dev/null || true
+[ -c /dev/fuse ] && $BB chmod 0666 /dev/fuse 2>/dev/null || true
+# Route high-rate Mali-G615 GPU IRQs to A78 core 5 (matching Chromium CrGpuMain)
+# and Display VBlank/OVL/DSI IRQs to A78 core 7 (matching Weston) instead of
+# hammering little A55 core 0 and triggering cross-cluster IPIs every frame.
+if [ -r /proc/interrupts ]; then
+    for irq in $($BB awk '/13000000\.mali/ {sub(/:$/, "", $1); print $1}' /proc/interrupts 2>/dev/null); do
+        [ -w "/proc/irq/$irq/smp_affinity_list" ] && $BB printf '5' > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true
+    done
+    for irq in $($BB awk '/disp-mutex0|disp-ovl[0-3]|1401a000\.dsi0/ {sub(/:$/, "", $1); print $1}' /proc/interrupts 2>/dev/null); do
+        [ -w "/proc/irq/$irq/smp_affinity_list" ] && $BB printf '7' > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true
+    done
+fi
+
+# Start system D-Bus, Polkit, and UPower so Steam GamepadUI has real battery and Wi-Fi UI.
+if command -v dbus-daemon >/dev/null 2>&1; then
+    $BB rm -f /run/dbus/pid /run/dbus/system_bus_socket 2>/dev/null || true
+    dbus-daemon --system --fork >> "$status_dir/dbus.log" 2>&1 || true
+    if [ -x /usr/lib/polkit-1/polkitd ]; then
+        /usr/lib/polkit-1/polkitd --no-debug > "$status_dir/polkitd.log" 2>&1 &
+    fi
+    if [ -x /usr/libexec/upowerd ]; then
+        /usr/libexec/upowerd > "$status_dir/upowerd.log" 2>&1 &
+    fi
+    if [ -x /usr/sbin/ktr2-steamos-manager ]; then
+        /usr/sbin/ktr2-steamos-manager --system > "$status_dir/steamos-system.log" 2>&1 &
+    fi
+fi
+
+# On 6 GB units (MemTotal < 7 GiB), also provision a 4 GiB swapfile inside the
+# root-owned .ktr2 directory on the Steam tail so Steam + games never OOM.
+setup_tail_swapfile() {
+    $BB grep -q '^state=mounted ' "$status_dir/steam-storage.status" 2>/dev/null || return 0
+    mem_kb="$($BB awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)"
+    [ "${mem_kb:-0}" -gt 0 ] && [ "$mem_kb" -lt 7340032 ] || return 0
+    swapfile=/run/media/steam/.ktr2/swapfile
+    if [ ! -f "$swapfile" ]; then
+        if command -v fallocate >/dev/null 2>&1; then
+            fallocate -l 4G "$swapfile" >> "$status_dir/memory.log" 2>&1 ||
+                $BB dd if=/dev/zero of="$swapfile" bs=1M count=4096 >> "$status_dir/memory.log" 2>&1 || return 1
+        else
+            $BB dd if=/dev/zero of="$swapfile" bs=1M count=4096 >> "$status_dir/memory.log" 2>&1 || return 1
+        fi
+        $BB chmod 0600 "$swapfile" || return 1
+        /sbin/mkswap "$swapfile" >> "$status_dir/memory.log" 2>&1 || return 1
+    fi
+    $BB chmod 0600 "$swapfile" 2>/dev/null || true
+    /sbin/swapon -p 10 "$swapfile" >> "$status_dir/memory.log" 2>&1 || return 1
+    $BB printf 'swapfile=4GiB priority=10 path=%s\n' "$swapfile" >> "$status_dir/memory.status"
+    return 0
+}
+setup_tail_swapfile || true
+
+# Supply metadata for the fixed Q10 inputs until a full udev service is staged.
+if [ -x /usr/sbin/ktr2-input-seat ]; then
+    /usr/sbin/ktr2-input-seat > "$status_dir/input-seat.log" 2>&1 ||
+        $BB printf 'input seat metadata failed\n' >> "$status_dir/modules.log"
+fi
+if [ -x /usr/sbin/ktr2-powerbuttond ] &&
+        $BB grep -q 'Name="mtk-pmic-keys"' /proc/bus/input/devices 2>/dev/null; then
+    /usr/sbin/ktr2-powerbuttond --enable-poweroff &
+    powerbutton_pid=$!
+    $BB printf 'powerbutton started=1 pid=%s\n' "$powerbutton_pid" >> "$status_dir/input-seat.log"
+fi
+if [ -x /usr/sbin/ktr2-volumed ]; then
+    /usr/sbin/ktr2-volumed > "$status_dir/volumed.log" 2>&1 &
+    volumed_pid=$!
+    $BB printf 'volumed started=1 pid=%s\n' "$volumed_pid" >> "$status_dir/input-seat.log"
+fi
+if [ -x /usr/sbin/ktr2-boostd ]; then
+    /usr/sbin/ktr2-boostd > "$status_dir/boostd.log" 2>&1 &
+    boostd_pid=$!
+    $BB printf 'boostd started=1 pid=%s\n' "$boostd_pid" >> "$status_dir/input-seat.log"
+fi
+
+# Capture GPU and DRM availability before starting a compositor. A Mali node,
+# a DRM render node, a loaded module, and a bound platform device are separate
+# contracts. Never call a generic render node "Mali" merely because it exists.
+mali_node=absent
+gpu_render_node=""
+[ -c /dev/mali0 ] && mali_node=present
+if [ -c /dev/mali0 ]; then
+    gpu_render_node=/dev/mali0
+else
+    for render in /dev/dri/renderD*; do
+        [ -c "$render" ] || continue
+        gpu_render_node="$render"
+        break
+    done
+fi
+gpu_module=absent
+if [ -d /sys/module/mali_kbase_mt6878_r44 ] || [ -d /sys/module/mali_kbase ]; then
+    gpu_module=live
+fi
+gpu_binding=absent
+for gpu_device in /sys/bus/platform/devices/*mali* /sys/bus/platform/devices/*gpueb*; do
+    [ -e "$gpu_device" ] || continue
+    [ -L "$gpu_device/driver" ] || continue
+    gpu_binding=bound
+    break
+done
+gpu_state="mali=$mali_node gpu_render_node=${gpu_render_node:-absent} mali_module=$gpu_module gpu_binding=$gpu_binding"
+[ -r /lib/firmware/mali_csffw.bin ] && gpu_state="$gpu_state mali_firmware=present" ||
+    gpu_state="$gpu_state mali_firmware=absent"
+connector_path=""
+connector_status=""
+connector_enabled=""
+connector_name=""
+find_connected_connector() {
+    connector_path=""
+    connector_status=""
+    connector_enabled=""
+    connector_name=""
+    for candidate in /sys/class/drm/card*-*; do
+        [ -d "$candidate" ] || continue
+        [ -r "$candidate/status" ] || continue
+        [ "$($BB cat "$candidate/status" 2>/dev/null)" = connected ] || continue
+        connector_path="$candidate"
+        connector_status="$candidate/status"
+        connector_enabled="$candidate/enabled"
+        connector_name="${candidate##*/}"
+        return 0
+    done
+    return 1
+}
+find_drm_connector() {
+    connector_path=""
+    connector_status=""
+    connector_enabled=""
+    connector_name=""
+    # DSI panels can expose empty status/enabled sysfs files even when legacy
+    # DRM GETCONNECTOR and SETCRTC work. Prefer connected, then named DSI.
+    fallback=""
+    for candidate in /sys/class/drm/card*-*; do
+        [ -d "$candidate" ] || continue
+        [ -r "$candidate/status" ] || continue
+        name="${candidate##*/}"
+        if [ "$($BB cat "$candidate/status" 2>/dev/null)" = connected ]; then
+            connector_path="$candidate"
+            connector_status="$candidate/status"
+            connector_enabled="$candidate/enabled"
+            connector_name="$name"
+            return 0
+        fi
+        case "$name" in *DSI*|*dsi*) fallback="$candidate" ;; esac
+    done
+    if [ -n "$fallback" ]; then
+        connector_path="$fallback"
+        connector_status="$fallback/status"
+        connector_enabled="$fallback/enabled"
+        connector_name="${fallback##*/}"
+        return 0
+    fi
+    return 1
+}
+set_panel_backlight() {
+    stage="$1"
+    for candidate in /sys/class/leds/lcd-backlight /sys/class/leds/*backlight* /sys/class/backlight/*; do
+        [ -d "$candidate" ] || continue
+        max="$($BB cat "$candidate/max_brightness" 2>/dev/null || true)"
+        case "$max" in ''|*[!0-9]*) continue ;; esac
+        target=$((max * 80 / 100))
+        [ "$target" -gt 0 ] || target=1
+        if $BB printf '%s' "$target" > "$candidate/brightness" 2>/dev/null; then
+            $BB printf 'backlight stage=%s path=%s max=%s target=%s\n' "$stage" "$candidate" "$max" "$target" >> "$status_dir/display.log"
+            return 0
+        fi
+        $BB printf 'backlight stage=%s path=%s write=failed max=%s target=%s\n' "$stage" "$candidate" "$max" "$target" >> "$status_dir/display.log"
+    done
+    $BB printf 'backlight stage=%s unavailable\n' "$stage" >> "$status_dir/display.log"
+    return 1
+}
+display_kms_result=unverified
+display_is_enabled() {
+    [ "$display_kms_result" = success ] && return 0
+    [ -n "$connector_status" ] || find_drm_connector || return 1
+    [ -r "$connector_status" ] && [ -r "$connector_enabled" ] || return 1
+    status_value="$($BB cat "$connector_status" 2>/dev/null || true)"
+    enabled_value="$($BB cat "$connector_enabled" 2>/dev/null || true)"
+    [ "$status_value" = connected ] && [ "$enabled_value" = enabled ]
+}
+connector_sysfs_usable() {
+    [ -n "$connector_status" ] || find_drm_connector || return 1
+    [ -r "$connector_status" ] && [ -r "$connector_enabled" ] || return 1
+    [ "$($BB cat "$connector_status" 2>/dev/null)" = connected ] || return 1
+    [ "$($BB cat "$connector_enabled" 2>/dev/null)" = enabled ]
+}
+weston_output_ready() {
+    weston_log="$1"
+    # DSI connector sysfs attributes are not consistently populated by the
+    # vendor DRM bridge. Prefer the kernel state when it is available, then
+    # accept Weston's own output-enable record as the userspace modeset proof.
+    display_is_enabled && return 0
+    [ -r "$weston_log" ] || return 1
+    # Process startup or DRM-device discovery alone is not a modeset. Weston
+    # must record an enabled output/head; a Wayland socket only proves that a
+    # compositor endpoint exists and is not evidence of physical scanout.
+    $BB grep -Eiq "(output|head)[^[:cntrl:]]*enabled" "$weston_log" && return 0
+    if $BB grep -Eiq "(fatal|failed to create.*(output|backend)|no outputs|backend.*failed)" "$weston_log"; then
+        return 1
+    fi
+    return 1
+}
+weston_log_uses_software_renderer() {
+    log="$1"
+    [ -r "$log" ] || return 1
+    # Ubuntu Mesa cannot use the Android Bionic Mali library directly. Treat a
+    # software GL renderer as a failed hardware-display attempt so the direct
+    # KMS path below takes ownership of the panel instead of hiding the real
+    # acceleration failure behind a live Weston process.
+    $BB grep -Eiq "(llvmpipe|softpipe|lavapipe|swiftshader|software rasterizer|swrast)" "$log"
+}
+display_wait_enabled() {
+    weston_log="${1:-}"
+    ticks=0
+    while [ "$ticks" -lt 15 ]; do
+        weston_output_ready "$weston_log" && return 0
+        if [ -n "${weston_pid:-}" ] && ! $BB kill -0 "$weston_pid" 2>/dev/null; then
+            return 1
+        fi
+        $BB sleep 1
+        ticks=$((ticks + 1))
+    done
+    weston_output_ready "$weston_log"
+}
+refresh_drm_card() {
+    drm_card=""
+    for card in /dev/dri/card*; do
+        [ -c "$card" ] || continue
+        drm_card="$card"
+        return 0
+    done
+    return 1
+}
+wait_for_drm_connector() {
+    ticks=0
+    while [ "$ticks" -lt 20 ]; do
+        $BB mdev -s >/dev/null 2>&1 || true
+        refresh_drm_card || true
+        find_drm_connector && [ -n "$drm_card" ] && return 0
+        $BB printf 'display wait tick=%s card=%s connector=%s\n' "$ticks" \
+            "${drm_card:-absent}" "${connector_name:-absent}" >> "$status_dir/display.log"
+        $BB sleep 1
+        ticks=$((ticks + 1))
+    done
+    return 1
+}
+stop_weston() {
+    [ -n "${weston_pid:-}" ] || return 0
+    $BB kill "$weston_pid" 2>/dev/null || true
+    stop_ticks=0
+    while $BB kill -0 "$weston_pid" 2>/dev/null; do
+        if [ "$stop_ticks" -ge 5 ]; then
+            $BB printf 'weston_stop=timeout pid=%s\n' "$weston_pid" >> "$status_dir/display.log"
+            return 1
+        fi
+        $BB sleep 1
+        stop_ticks=$((stop_ticks + 1))
+    done
+    wait "$weston_pid" 2>/dev/null || true
+    weston_pid=""
+}
+start_weston() {
+    weston_log="$1"
+    weston_renderer="$2"
+    # A restarted compositor must never inherit a stale Wayland endpoint from
+    # the failed renderer attempt; only sockets created by this process count.
+    $BB rm -f /run/user/0/wayland-* /run/user/0/wayland-*.lock 2>/dev/null || true
+    # The kernel has no VT and this device currently exposes evdev input before
+    # seat metadata is available. Force libseat's builtin backend to avoid the
+    # VT-bound seat path, then let Weston own DRM for the desktop session.
+    export SEATD_VTBOUND=0
+    export LIBSEAT_BACKEND=builtin
+    if [ "$weston_renderer" = default ]; then
+        weston --backend=drm-backend.so --renderer=pixman \
+            --continue-without-input --config=/etc/ktr2/weston.ini \
+            --log="$weston_log" > "${weston_log}.stdout" 2>&1 &
+    else
+        weston --backend=drm-backend.so --renderer="$weston_renderer" \
+            --continue-without-input --config=/etc/ktr2/weston.ini \
+            --log="$weston_log" > "${weston_log}.stdout" 2>&1 &
+    fi
+    weston_pid=$!
+    # Pin Weston's DRM/pixman compositor to dedicated Cortex-A78 core 7 at high
+    # priority so touch input (synaptics_dsx) and VBlank commits are never preempted
+    # by Steam/Chromium threads on cores 4-6.
+    if command -v taskset >/dev/null 2>&1; then
+        taskset -pc 7 "$weston_pid" >/dev/null 2>&1 || true
+    fi
+    if command -v chrt >/dev/null 2>&1; then
+        chrt -r -p 12 "$weston_pid" >/dev/null 2>&1 || $BB renice -10 -p "$weston_pid" >/dev/null 2>&1 || true
+    else
+        $BB renice -10 -p "$weston_pid" >/dev/null 2>&1 || true
+    fi
+}
+
+# Start DRM userspace only after the kernel has exposed a DRM card. Verify the
+# connector's enabled state, not merely that the Weston process exists. The
+# MML platform provider is loaded by early userspace before this path.
+scanout_pid=""
+start_direct_scanout() {
+    [ -x /usr/sbin/ktr2-drm-scanout ] || return 1
+    /usr/sbin/ktr2-drm-scanout --hold > /run/ktr2/drm-scanout.log 2>&1 &
+    scanout_pid=$!
+    ticks=0
+    while [ "$ticks" -lt 8 ]; do
+        if $BB grep -q 'setcrtc=success' /run/ktr2/drm-scanout.log 2>/dev/null; then
+            display_kms_result=success
+            return 0
+        fi
+        $BB kill -0 "$scanout_pid" 2>/dev/null || break
+        $BB sleep 1
+        ticks=$((ticks + 1))
+    done
+    if $BB grep -q 'setcrtc=success' /run/ktr2/drm-scanout.log 2>/dev/null; then
+        display_kms_result=success
+        return 0
+    fi
+    return 1
+}
+if wait_for_drm_connector; then
+    gpu_state="$gpu_state drm=present"
+    $BB printf 'display connector ready card=%s connector=%s\n' "$drm_card" "$connector_name" >> "$status_dir/display.log"
+else
+    gpu_state="$gpu_state drm=absent"
+    refresh_drm_card || true
+    $BB printf 'display connector timeout card=%s connector=%s\n' "${drm_card:-absent}" "${connector_name:-absent}" >> "$status_dir/display.log"
+fi
+status gpu "$gpu_state"
+set_panel_backlight before-userspace || true
+direct_kms_boot=0
+if [ -n "$drm_card" ] && [ -n "$connector_name" ] &&
+        [ -x /usr/sbin/ktr2-kms-handoff ] && [ -x /usr/bin/gamescope ] &&
+        $BB grep -q '^state=mounted ' "$status_dir/steam-storage.status" 2>/dev/null &&
+        [ -f /run/media/steam/.ktr2/seed-installed ] &&
+        [ ! -f /run/ktr2/force-weston ]; then
+    # Normal booted Q10 with Steam seed ready: skip Weston completely so Gamescope
+    # owns /dev/dri/card0 directly via zero-copy PanVK DMA-BUF PRIME scanout.
+    direct_kms_boot=1
+    set_panel_backlight after-direct-kms || true
+    status display "drm=present direct-kms=gamescope renderer=panvk-prime modeset=enabled connector=$connector_name backlight=80-percent"
+elif [ -n "$drm_card" ] && [ -x /usr/bin/weston ] && [ -n "$connector_name" ]; then
+    $BB mkdir -p /run/user/0
+    $BB chmod 0700 /run/user/0
+    export XDG_RUNTIME_DIR=/run/user/0
+    : > /run/ktr2/weston-attempts.log
+    $BB printf 'attempt=default\n' >> /run/ktr2/weston-attempts.log
+    start_weston /run/ktr2/weston.log default
+    renderer=pixman
+    display_userspace_ready=0
+    # Validate the log that belongs to the process just started. A successful
+    # default Weston must never be judged by the stale pixman log.
+    if display_wait_enabled /run/ktr2/weston.log &&
+            $BB kill -0 "$weston_pid" 2>/dev/null &&
+            ! weston_log_uses_software_renderer /run/ktr2/weston.log; then
+        display_userspace_ready=1
+        $BB printf 'default=ready renderer=pixman\n' >> /run/ktr2/weston-attempts.log
+    else
+        $BB printf 'default=failed enabled=%s software=%s\n' \
+            "$($BB cat "$connector_enabled" 2>/dev/null || echo absent)" \
+            "$(weston_log_uses_software_renderer /run/ktr2/weston.log && echo 1 || echo 0)" \
+            >> /run/ktr2/weston-attempts.log
+        if stop_weston; then
+            $BB printf 'attempt=pixman\n' >> /run/ktr2/weston-attempts.log
+            start_weston /run/ktr2/weston-pixman.log pixman
+            renderer=pixman
+            if display_wait_enabled /run/ktr2/weston-pixman.log && $BB kill -0 "$weston_pid" 2>/dev/null; then
+                if weston_log_uses_software_renderer /run/ktr2/weston-pixman.log; then
+                    $BB printf 'pixman=software; falling back to direct-kms\n' >> /run/ktr2/weston-attempts.log
+                else
+                    display_userspace_ready=1
+                    $BB printf 'pixman=ready renderer=pixman\n' >> /run/ktr2/weston-attempts.log
+                fi
+            else
+                $BB printf 'pixman=failed\n' >> /run/ktr2/weston-attempts.log
+            fi
+        else
+            $BB printf 'pixman=blocked reason=previous-weston-running\n' >> /run/ktr2/weston-attempts.log
+        fi
+    fi
+    if [ "$display_userspace_ready" -eq 1 ]; then
+        set_panel_backlight after-weston || true
+        status display "drm=present weston=running renderer=$renderer modeset=enabled connector=$connector_name backlight=80-percent"
+        if [ -x /usr/bin/weston-terminal ]; then
+            # Wait for the compositor socket and pass its actual name. This
+            # avoids the common failure where Weston is alive but the client
+            # starts before wayland-0 exists or guesses a stale display name.
+            wayland_display=""
+            for ui_attempt in 1 2 3 4 5 6 7 8 9 10; do
+                for wayland_socket in /run/user/0/wayland-*; do
+                    [ -S "$wayland_socket" ] || continue
+                    wayland_display="${wayland_socket##*/}"
+                    break
+                done
+                [ -n "$wayland_display" ] && break
+                $BB sleep 1
+            done
+            if [ -n "$wayland_display" ]; then
+                WAYLAND_DISPLAY="$wayland_display" weston-terminal --fullscreen \
+                    > /run/ktr2/weston-terminal.log 2>&1 &
+                weston_ui_pid=$!
+                $BB sleep 1
+                if $BB kill -0 "$weston_ui_pid" 2>/dev/null; then
+                    $BB printf 'ui=weston-terminal started=1 display=%s pid=%s\n' \
+                        "$wayland_display" "$weston_ui_pid" >> "$status_dir/display.log"
+                else
+                    $BB printf 'ui=weston-terminal started=0 display=%s exited=1\n' \
+                        "$wayland_display" >> "$status_dir/display.log"
+                fi
+            else
+                $BB printf 'ui=weston-terminal started=0 wayland-socket=missing\n' \
+                    >> "$status_dir/display.log"
+            fi
+        else
+            $BB printf 'ui=weston-terminal started=0 missing=1\n' >> "$status_dir/display.log"
+        fi
+    elif stop_weston && start_direct_scanout; then
+        status display "drm=present direct-kms=running renderer=direct modeset=enabled connector=$connector_name weston=failed"
+    else
+        stop_weston
+        status display "drm=present weston=failed direct-kms=failed modeset=$(display_is_enabled && echo enabled || echo disabled) log=/run/ktr2/weston-pixman.log"
+    fi
+elif [ -n "$drm_card" ]; then
+    if start_direct_scanout; then
+        status display "drm=present direct-kms=running renderer=direct modeset=enabled connector=$connector_name weston=missing"
+    else
+        status display "drm=present weston=missing direct-kms=failed modeset=$(display_is_enabled && echo enabled || echo disabled)"
+    fi
+else
+    status display "drm=absent weston=not-started direct-kms=not-started modeset=not-attempted"
+fi
+
+# The ConfigFS gadget is moved into the rootfs by PID 1. Verify that the
+# control tree, UDC binding and tty node remain visible after mdev has created
+# /dev; if the early gadget was not available, reconstruct the same ACM-only
+# gadget here rather than silently leaving the console disconnected.
+usb_name=""
+usb_state="absent"
+usb_speed="unknown"
+usb_role="unknown"
+usb_gadget_base=/config/usb_gadget/ktr2_diag
+usb_role_is_device() {
+    usb_role="unknown"
+    role_seen=0
+    for role_path in /sys/class/usb_role/*/role; do
+        [ -r "$role_path" ] || continue
+        role_seen=1
+        value="$($BB cat "$role_path" 2>/dev/null || true)"
+        value="$(printf '%s' "$value" | $BB tr -d '\r\n')"
+        usb_role="$value"
+        $BB printf 'role path=%s value=%s\n' "$role_path" "$value" >> "$status_dir/usb.log"
+        [ "$value" = device ] && return 0
+        [ "$value" = host ] && return 1
+    done
+    # Some vendor kernels omit usb_role entirely but expose the role below the
+    # controller or device-tree node. Read those attributes without forcing a
+    # role transition.
+    for role_path in \
+        /sys/bus/platform/devices/11201000.usb0/role \
+        /sys/bus/platform/devices/11201000.usb0/usb_role/role \
+        /sys/devices/platform/11201000.usb0/role \
+        /sys/devices/platform/11201000.usb0/usb_role/role; do
+        [ -r "$role_path" ] || continue
+        role_seen=1
+        value="$($BB cat "$role_path" 2>/dev/null | $BB tr -d '\r\n' || true)"
+        usb_role="$value"
+        [ "$value" = peripheral ] && usb_role="device"
+        $BB printf 'role-fallback path=%s value=%s normalized=%s\n' "$role_path" "$value" "$usb_role" >> "$status_dir/usb.log"
+        [ "$usb_role" = device ] && return 0
+        [ "$value" = host ] && return 1
+    done
+    # A UDC exists only when the kernel has registered a peripheral-capable
+    # controller. It is the compatibility fallback when no role attribute is
+    # exported; an explicit host result above always blocks the gadget.
+    for udc in /sys/class/udc/*; do
+        [ -e "$udc" ] || continue
+        usb_role="device"
+        $BB printf 'role-fallback udc=%s value=device\n' "$udc" >> "$status_dir/usb.log"
+        return 0
+    done
+    [ "$role_seen" -eq 1 ] && return 1
+    return 1
+}
+configfs_mounted() {
+    $BB awk '$2 == "/config" && $3 == "configfs" {found=1}
+        END {exit !found}' /proc/mounts
+}
+usb_gadget_is_android() {
+    gadget="$1"
+    vendor="$($BB cat "$gadget/idVendor" 2>/dev/null | $BB tr -d '\r\n' || true)"
+    [ "$vendor" = 0x18d1 ] || [ "$vendor" = 18d1 ] && return 0
+    for function in ffs.adb gser.gs0 gser.gs1 gser.gs2; do
+        [ -e "$gadget/functions/$function" ] && return 0
+    done
+    return 1
+}
+usb_other_gadget_bound() {
+    [ -d /config/usb_gadget ] || return 1
+    for gadget in /config/usb_gadget/*; do
+        [ -d "$gadget" ] || continue
+        [ "$gadget" = "$usb_gadget_base" ] && continue
+        bound="$($BB cat "$gadget/UDC" 2>/dev/null | $BB tr -d '\r\n' || true)"
+        if [ -n "$bound" ]; then
+            if usb_gadget_is_android "$gadget"; then
+                if $BB printf '\n' > "$gadget/UDC" 2>/dev/null; then
+                    $BB printf 'USB Android gadget detached for ACM handoff gadget=%s udc=%s; host re-enumeration expected\n' "$gadget" "$bound" >> "$status_dir/usb.log"
+                    continue
+                fi
+                $BB printf 'USB Android gadget handoff failed gadget=%s udc=%s\n' "$gadget" "$bound" >> "$status_dir/usb.log"
+            fi
+            $BB printf 'USB ownership preserved gadget=%s udc=%s\n' "$gadget" "$bound" >> "$status_dir/usb.log"
+            usb_owner="other:$gadget:$bound"
+            return 0
+        fi
+    done
+    return 1
+}
+usb_link_is_acm() {
+    link="$usb_gadget_base/configs/c.1/acm.gs0"
+    [ -L "$link" ] || return 1
+    target="$(readlink -f "$link" 2>/dev/null || true)"
+    expected="$(readlink -f "$usb_gadget_base/functions/acm.gs0" 2>/dev/null || true)"
+    [ -n "$expected" ] && [ "$target" = "$expected" ]
+}
+normalize_usb_acm_link() {
+    link="$usb_gadget_base/configs/c.1/acm.gs0"
+    if [ -L "$link" ]; then
+        usb_link_is_acm && return 0
+        target="$(readlink "$link" 2>/dev/null || true)"
+        $BB printf 'ACM link target is unrelated; refusing overwrite target=%s\n' "$target" >> "$status_dir/usb.log"
+        return 1
+    elif [ -e "$link" ]; then
+        $BB printf 'ACM link path is not a symlink; refusing overwrite\n' >> "$status_dir/usb.log"
+        return 1
+    fi
+    $BB ln -s "$usb_gadget_base/functions/acm.gs0" "$link"
+}
+ensure_usb_gadget() {
+    usb_role_is_device || return 1
+    if ! configfs_mounted; then
+        $BB mount -t configfs configfs /config >> "$status_dir/usb.log" 2>&1 || {
+            configfs_mounted || return 1
+        }
+    fi
+    [ -d /config/usb_gadget ] || return 1
+    usb_owner="ktr2_diag"
+    if usb_other_gadget_bound; then
+        return 2
+    fi
+    new_gadget=0
+    if [ ! -d "$usb_gadget_base" ]; then
+        $BB mkdir -p "$usb_gadget_base" || return 1
+        new_gadget=1
+    fi
+    if [ "$new_gadget" -eq 1 ] || [ ! -e "$usb_gadget_base/idVendor" ]; then
+        $BB mkdir -p "$usb_gadget_base/strings/0x409" \
+            "$usb_gadget_base/configs/c.1/strings/0x409" \
+            "$usb_gadget_base/functions/acm.gs0" || return 1
+        $BB printf '0x1d6b' > "$usb_gadget_base/idVendor" || return 1
+        $BB printf '0x0102' > "$usb_gadget_base/idProduct" || return 1
+        $BB printf '0x0001' > "$usb_gadget_base/bcdDevice" || return 1
+        $BB printf '0x0200' > "$usb_gadget_base/bcdUSB" || return 1
+        $BB printf 'KTR2-LINUX-DEVEL' > "$usb_gadget_base/strings/0x409/serialnumber" || return 1
+        $BB printf 'Linux development' > "$usb_gadget_base/strings/0x409/manufacturer" || return 1
+        $BB printf 'KT-R2 read-only boot diagnostics' > "$usb_gadget_base/strings/0x409/product" || return 1
+        $BB printf 'ACM diagnostic output' > "$usb_gadget_base/configs/c.1/strings/0x409/configuration" || return 1
+        $BB printf '100' > "$usb_gadget_base/configs/c.1/MaxPower" || return 1
+    fi
+    [ -d "$usb_gadget_base/functions/acm.gs0" ] || $BB mkdir "$usb_gadget_base/functions/acm.gs0" || return 1
+    [ -d "$usb_gadget_base/configs/c.1" ] || $BB mkdir -p "$usb_gadget_base/configs/c.1/strings/0x409" || return 1
+    normalize_usb_acm_link || return 1
+
+    bound="$(cat "$usb_gadget_base/UDC" 2>/dev/null | $BB tr -d '\r\n' || true)"
+    if [ -n "$bound" ] && [ ! -e "/sys/class/udc/$bound" ]; then
+        $BB printf 'stale-bound-udc=%s; clearing\n' "$bound" >> "$status_dir/usb.log"
+        $BB printf '\n' > "$usb_gadget_base/UDC" || return 1
+        bound=""
+    fi
+    if [ -z "$bound" ]; then
+        for udc in /sys/class/udc/*; do
+            [ -e "$udc" ] || continue
+            udc_name="${udc##*/}"
+            $BB printf '%s' "$udc_name" > "$usb_gadget_base/UDC" || continue
+            bound="$(cat "$usb_gadget_base/UDC" 2>/dev/null | $BB tr -d '\r\n' || true)"
+            [ "$bound" = "$udc_name" ] && break
+            $BB printf '\n' > "$usb_gadget_base/UDC" || true
+            bound=""
+        done
+    fi
+    [ -n "$bound" ] && [ -e "/sys/class/udc/$bound" ] || return 1
+    $BB mdev -s >/dev/null 2>&1 || true
+    if [ ! -c /dev/ttyGS0 ] && [ -r /sys/class/tty/ttyGS0/dev ]; then
+        # Recover only the device node. A live UDC is never unbound merely
+        # because mdev missed the ACM node during rootfs handoff.
+        tty_dev="$($BB cat /sys/class/tty/ttyGS0/dev 2>/dev/null || true)"
+        tty_major="${tty_dev%%:*}"
+        tty_minor="${tty_dev##*:}"
+        case "$tty_major:$tty_minor" in
+            ''|*[!0-9:]* ) ;;
+            *) $BB mknod /dev/ttyGS0 c "$tty_major" "$tty_minor" 2>/dev/null || true ;;
+        esac
+    fi
+    [ -c /dev/ttyGS0 ] || {
+        $BB printf 'bound UDC=%s but ttyGS0 node is unavailable; preserving binding without rebind\n' "$bound" >> "$status_dir/usb.log"
+        return 1
+    }
+    verify="$($BB cat "$usb_gadget_base/UDC" 2>/dev/null | $BB tr -d '\r\n' || true)"
+    [ "$verify" = "$bound" ] || return 1
+    return 0
+}
+
+# PID 1 owns the only safe USB gadget transition. Once /config and UDC have
+# been handed to the rootfs, this script is observation-only: remounting
+# ConfigFS, rewriting descriptors, or rebinding UDC here can disconnect the
+# host after the early ACM console has already enumerated.
+observe_usb_gadget() {
+    usb_owner="ktr2_diag-observe-only"
+    usb_gadget_udc="$($BB cat "$usb_gadget_base/UDC" 2>/dev/null | $BB tr -d '\r\n' || true)"
+    [ -n "$usb_gadget_udc" ] || return 1
+    [ -e "/sys/class/udc/$usb_gadget_udc" ] || return 1
+    return 0
+}
+$BB mkdir -p "$status_dir"
+# The early PID 1 normally creates and binds the ACM gadget. If that phase
+# ran before the UDC or mdev node appeared, finish the same safe operation
+# here. ensure_usb_gadget refuses an active foreign gadget and never unbinds a
+# live host connection; it only claims an unowned controller.
+usb_role_is_device >/dev/null 2>&1 || true
+usb_owner="ktr2_diag-observe-only"
+usb_repair_rc=0
+if ! observe_usb_gadget; then
+    usb_repair_rc=1
+    for attempt in 1 2 3 4 5; do
+        ensure_usb_gadget
+        usb_repair_rc=$?
+        [ "$usb_repair_rc" -eq 0 ] && break
+        # rc=2 means a different gadget owns the UDC. Waiting cannot safely
+        # replace it, but a transient owner may release it during handoff.
+        $BB sleep 1
+    done
+    if [ "$usb_repair_rc" -eq 0 ]; then
+        usb_owner="ktr2_diag"
+        $BB printf 'rootfs_usb_repair=ok owner=%s attempts=%s\n' "$usb_owner" "$attempt" >> "$status_dir/usb.log"
+    elif [ "$usb_repair_rc" -eq 2 ]; then
+        usb_owner="other-gadget-owner"
+        $BB printf 'rootfs_usb_repair=blocked owner=%s attempts=%s; no UDC mutation\n' "$usb_owner" "$attempt" >> "$status_dir/usb.log"
+    else
+        $BB printf 'rootfs_usb_repair=failed rc=%s attempts=%s; no further UDC mutation\n' "$usb_repair_rc" "$attempt" >> "$status_dir/usb.log"
+    fi
+else
+    $BB printf 'rootfs_usb_observe=ok owner=%s; no UDC mutation\n' "$usb_owner" >> "$status_dir/usb.log"
+fi
+for udc in /sys/class/udc/*; do
+    [ -e "$udc" ] || continue
+    usb_name="${udc##*/}"
+    usb_state="$($BB cat "$udc/state" 2>/dev/null || echo unknown)"
+    usb_speed="$($BB cat "$udc/current_speed" 2>/dev/null || echo unknown)"
+    break
+done
+usb_gadget_udc="$($BB cat "$usb_gadget_base/UDC" 2>/dev/null | $BB tr -d '\r\n' || true)"
+usb_tty=0
+[ -c /dev/ttyGS0 ] && usb_tty=1
+usb_valid=0
+usb_link_is_acm && [ "$usb_role" = device ] && [ -n "$usb_gadget_udc" ] && [ -e "/sys/class/udc/$usb_gadget_udc" ] && [ "$usb_tty" -eq 1 ] && usb_valid=1
+status usb "valid=$usb_valid role=$usb_role owner=$usb_owner repair_rc=$usb_repair_rc udc=${usb_name:-absent} state=$usb_state speed=$usb_speed gadget_udc=${usb_gadget_udc:-absent} ttyGS0=$usb_tty acm_link=$(usb_link_is_acm && echo valid || echo invalid) configfs=$(test -d /config/usb_gadget && echo present || echo absent)"
+
+# Bring up the internal Wi-Fi interface. The factory MT6878 driver exposes a
+# WMT power-control character device before it creates wlan0; merely running
+# iw/rfkill is insufficient and was the reason the previous image stopped at
+# phy0 with no network interface. The write is supervised so a stuck firmware
+# ioctl cannot block PID 1 or delay the display/console path.
+wifi_power_rc=absent
+wifi_nvram_rc=not-run
+scp_wifi_state=unknown
+if [ -r /run/ktr2/scp-wifi.state ]; then
+    scp_wifi_state="$($BB cat /run/ktr2/scp-wifi.state 2>/dev/null | $BB tr -d '\r\n' || true)"
+fi
+read_device_wifi_nvram() {
+    # Read this unit's own factory Wi-Fi calibration & MAC from UFS nvdata
+    # (read-only, noload) so 6+128 and 8+256 devices never share a baked MAC.
+    nvdata_dev=""
+    for entry in /sys/class/block/sd*; do
+        [ -r "$entry/uevent" ] || continue
+        if $BB grep -qx 'PARTNAME=nvdata' "$entry/uevent" 2>/dev/null &&
+                $BB grep -qx 'DEVTYPE=partition' "$entry/uevent" 2>/dev/null; then
+            real="$($BB readlink -f "$entry" 2>/dev/null || true)"
+            case "$real" in
+                /sys/devices/platform/soc/112b0000.ufshci/*)
+                    nvdata_dev="/dev/${entry##*/}"
+                    break ;;
+            esac
+        fi
+    done
+    [ -b "$nvdata_dev" ] || return 1
+    $BB mkdir -p /run/ktr2/nvdata-mnt || return 1
+    if ! $BB mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$nvdata_dev" /run/ktr2/nvdata-mnt >> "$status_dir/wifi-nvram-power.log" 2>&1; then
+        $BB rmdir /run/ktr2/nvdata-mnt 2>/dev/null || true
+        return 1
+    fi
+    rc=1
+    if [ -r /run/ktr2/nvdata-mnt/APCFG/APRDEB/WIFI ] &&
+            [ "$(stat -c %s /run/ktr2/nvdata-mnt/APCFG/APRDEB/WIFI 2>/dev/null || echo 0)" = 6146 ]; then
+        if $BB cp /run/ktr2/nvdata-mnt/APCFG/APRDEB/WIFI /run/ktr2/nvdata-wifi.bin; then
+            $BB chmod 0600 /run/ktr2/nvdata-wifi.bin
+            $BB printf 'wifi_nvram_source=device-nvdata dev=%s\n' "$nvdata_dev" >> "$status_dir/wifi-nvram-power.log"
+            rc=0
+        fi
+    fi
+    $BB umount /run/ktr2/nvdata-mnt 2>/dev/null || true
+    $BB rmdir /run/ktr2/nvdata-mnt 2>/dev/null || true
+    return "$rc"
+}
+wifi_nvram_calibrate() {
+    nvram_source=/usr/lib/ktr2/nvdata-wifi.bin
+    nvram_helper=/usr/sbin/ktr2-wifi-nvram-powe
+    command -v python3 >/dev/null 2>&1 || return 2
+    [ -x "$nvram_helper" ] || return 2
+    if ! read_device_wifi_nvram; then
+        [ -r "$nvram_source" ] || return 2
+        [ "$(stat -c %s "$nvram_source" 2>/dev/null || echo 0)" = 6146 ] || return 2
+        $BB cp "$nvram_source" /run/ktr2/nvdata-wifi.bin || return 1
+        $BB chmod 0600 /run/ktr2/nvdata-wifi.bin || return 1
+        $BB printf 'wifi_nvram_source=image-fallback\n' >> "$status_dir/wifi-nvram-power.log"
+    fi
+    python3 "$nvram_helper" >> "$status_dir/wifi-nvram-power.log" 2>&1 &
+    child=$!
+    ticks=0
+    while $BB kill -0 "$child" 2>/dev/null; do
+        if [ "$ticks" -ge 40 ]; then
+            $BB printf 'wifi_nvram_timeout=40s\n' >> "$status_dir/wifi-nvram-power.log"
+            $BB kill -KILL "$child" 2>/dev/null || true
+            return 124
+        fi
+        $BB sleep 1
+        ticks=$((ticks + 1))
+    done
+    wait "$child" 2>/dev/null
+}
+wifi_power_on() {
+    ticks=0
+    while [ ! -c /dev/wmtWifi ] && [ "$ticks" -lt 3 ]; do
+        $BB mdev -s >/dev/null 2>&1 || true
+        $BB sleep 1
+        ticks=$((ticks + 1))
+    done
+    [ -c /dev/wmtWifi ] || return 2
+    ($BB printf 1 > /dev/wmtWifi) >> "$status_dir/wifi.log" 2>&1 &
+    child=$!
+    ticks=0
+    while $BB kill -0 "$child" 2>/dev/null; do
+        if [ "$ticks" -ge 10 ]; then
+            $BB printf 'wifi_power_timeout=10s\n' >> "$status_dir/wifi.log"
+            $BB kill -KILL "$child" 2>/dev/null || true
+            # A driver blocked in uninterruptible sleep cannot be reaped yet.
+            return 124
+        fi
+        $BB sleep 1
+        ticks=$((ticks + 1))
+    done
+    wait "$child" 2>/dev/null
+}
+if command -v rfkill >/dev/null 2>&1; then
+    rfkill unblock all >> "$status_dir/wifi.log" 2>&1 || true
+fi
+wifi_power_status=125
+# The loader and the WMT/WLAN module phase are independent. In particular,
+# conninfra_loader may return an error after the post-loader has successfully
+# registered /dev/wmtWifi and wlan0. The old exact `scp=ready*` check treated
+# that valid state as "not ready" and prevented Wi-Fi from ever powering on.
+wifi_power_allowed=0
+case "$scp_wifi_state" in
+    scp=ready*|*'wifi=modules-loaded'*|*'wifi=modules-partial'*)
+        # The WMT character device can exist even when the WLAN module rejected
+        # its init. Never write power/NVRAM commands unless the WLAN module is live.
+        [ "$($BB cat /sys/module/wlan_drv_gen4m_6878/initstate 2>/dev/null)" = live ] && wifi_power_allowed=1 ;;
+esac
+if [ "$wifi_power_allowed" -eq 1 ]; then
+    wifi_nvram_calibrate
+    wifi_nvram_status=$?
+    if [ "$wifi_nvram_status" -eq 0 ]; then
+        wifi_nvram_rc=ok
+        wifi_power_status=0
+        wifi_power_rc=ok
+    else
+        [ "$wifi_nvram_status" -eq 2 ] && wifi_nvram_rc=unavailable || wifi_nvram_rc=failed
+        wifi_power_on
+        wifi_power_status=$?
+        if [ "$wifi_power_status" -eq 0 ]; then
+            wifi_power_rc=ok
+        elif [ "$wifi_power_status" -eq 2 ]; then
+            wifi_power_rc=missing
+        else
+            wifi_power_rc=failed
+        fi
+    fi
+elif [ "$($BB cat /sys/module/wlan_drv_gen4m_6878/initstate 2>/dev/null)" != live ]; then
+    wifi_power_rc=blocked-wlan-not-live
+    $BB printf 'wifi_power=blocked reason=wlan-module-not-live\n' >> "$status_dir/wifi.log"
+elif $BB printf '%s' "$scp_wifi_state" | $BB grep -q 'scp=loader-failed'; then
+    wifi_power_rc=blocked-scp-loader-failed
+    $BB printf 'wifi_power=blocked reason=post-loader-not-registered state=%s\n' "$scp_wifi_state" >> "$status_dir/wifi.log"
+else
+    wifi_power_rc=blocked-scp-not-ready
+    $BB printf 'wifi_power=blocked reason=scp-stage-not-ready state=%s\n' "${scp_wifi_state:-unknown}" >> "$status_dir/wifi.log"
+fi
+find_wifi_iface() {
+    if [ -e /sys/class/net/wlan0 ]; then
+        printf 'wlan0\n'
+        return 0
+    fi
+    if command -v iw >/dev/null 2>&1; then
+        iw dev 2>/dev/null | $BB awk '$1 == "Interface" && $2 !~ /^p2p/ {print $2; exit}'
+    fi
+}
+wifi_iface="$(find_wifi_iface)"
+if [ -z "$wifi_iface" ] && [ "$wifi_power_rc" = ok ]; then
+    ticks=0
+    while [ "$ticks" -lt 12 ] && [ -z "$wifi_iface" ]; do
+        $BB sleep 1
+        wifi_iface="$(find_wifi_iface)"
+        ticks=$((ticks + 1))
+    done
+fi
+[ -n "$wifi_iface" ] || for entry in /sys/class/net/wlan*; do
+    [ -e "$entry" ] || continue
+    wifi_iface="${entry##*/}"
+    break
+done
+if [ -n "$wifi_iface" ]; then
+    if command -v iw >/dev/null 2>&1; then
+        iw reg set CN >> "$status_dir/wifi.log" 2>&1 || true
+    fi
+    ip link set "$wifi_iface" up >> "$status_dir/wifi.log" 2>&1 || true
+    if command -v iw >/dev/null 2>&1; then
+        iw dev "$wifi_iface" set power_save off >> "$status_dir/wifi.log" 2>&1 || true
+    fi
+    if [ "$scp_wifi_state" != "unknown" ] && $BB printf '%s' "$scp_wifi_state" | $BB grep -q 'scp=failed'; then
+        status wifi "scp=failed stage=$scp_wifi_state phy=present interface=$wifi_iface operstate=observed nvram=$wifi_nvram_rc power=$wifi_power_rc wpa=blocked"
+    elif [ "$wifi_power_rc" != ok ]; then
+        status wifi "scp=${scp_wifi_state:-unknown} phy=present interface=$wifi_iface operstate=observed nvram=$wifi_nvram_rc power=$wifi_power_rc wpa=blocked"
+    else
+        # Mark the Wi-Fi interface as udev-initialized so NetworkManager manages it
+        # even without systemd-udevd running.
+        wifi_ifindex="$($BB cat "/sys/class/net/$wifi_iface/ifindex" 2>/dev/null || true)"
+        if [ -n "$wifi_ifindex" ]; then
+            $BB printf 'E:ID_NET_DRIVER=wlan_drv_gen4m_6878\nE:NM_UNMANAGED=0\n' > "/run/udev/data/n$wifi_ifindex"
+            $BB chmod 0644 "/run/udev/data/n$wifi_ifindex"
+        fi
+        if command -v NetworkManager >/dev/null 2>&1 && [ -S /run/dbus/system_bus_socket ]; then
+            [ -x /usr/sbin/ktr2-nm-migrate ] && /usr/sbin/ktr2-nm-migrate >> "$status_dir/wifi.log" 2>&1 || true
+            if command -v wpa_supplicant >/dev/null 2>&1; then
+                wpa_supplicant -u -s -B >> "$status_dir/wifi.log" 2>&1 || true
+            fi
+            NetworkManager >> "$status_dir/wifi.log" 2>&1 || true
+            status wifi "scp=${scp_wifi_state:-unknown} phy=present interface=$wifi_iface operstate=up nvram=$wifi_nvram_rc power=$wifi_power_rc manager=NetworkManager"
+        else
+            wifi_conf=""
+            for candidate in \
+                /run/ktr2/wpa_supplicant.conf \
+                /run/media/steam/.ktr2/wpa_supplicant.conf \
+                /etc/ktr2/wpa_supplicant.conf \
+                /etc/wpa_supplicant/wpa_supplicant.conf; do
+                if [ -r "$candidate" ]; then
+                    wifi_conf="$candidate"
+                    break
+                fi
+            done
+            if [ -n "$wifi_conf" ] && command -v wpa_supplicant >/dev/null 2>&1; then
+                wpa_supplicant -B -i "$wifi_iface" -c "$wifi_conf" >> "$status_dir/wifi.log" 2>&1 || true
+                if [ -x /usr/sbin/ktr2-wifi-dhcp-hook ] && command -v wpa_cli >/dev/null 2>&1; then
+                    wpa_cli -B -i "$wifi_iface" -P /run/ktr2/wpa-cli.pid -a /usr/sbin/ktr2-wifi-dhcp-hook >> "$status_dir/wifi.log" 2>&1 || true
+                    dhcp_mode=wpa-hook
+                else
+                    dhcp_mode=unavailable
+                fi
+                status wifi "scp=${scp_wifi_state:-unknown} phy=present interface=$wifi_iface operstate=up nvram=$wifi_nvram_rc power=$wifi_power_rc wpa=started dhcp=$dhcp_mode"
+            else
+                status wifi "scp=${scp_wifi_state:-unknown} phy=present interface=$wifi_iface operstate=up nvram=$wifi_nvram_rc power=$wifi_power_rc wpa=not-configured"
+            fi
+        fi
+    fi
+else
+    phy_state=unknown
+    [ -e /sys/class/ieee80211/phy0 ] && phy_state=present
+    status wifi "scp=${scp_wifi_state:-unknown} phy=$phy_state interface=absent power=$wifi_power_rc wpa=not-started"
+fi
+
+# Bring up MT6637 Bluetooth via /dev/stpbt <-> hci_uart (N_HCI H4) bridge and BlueZ
+# so Steam Settings -> Bluetooth and PipeWire Bluetooth audio (A2DP/HFP) work cleanly.
+if [ -x /usr/sbin/ktr2-bt-bridge ] && [ -x /usr/libexec/bluetooth/bluetoothd ] && [ -S /run/dbus/system_bus_socket ]; then
+    (
+        bt_ticks=0
+        while [ "$bt_ticks" -lt 15 ] && [ ! -c /dev/stpbt ]; do
+            $BB sleep 1
+            bt_ticks=$((bt_ticks + 1))
+        done
+        if [ -c /dev/stpbt ]; then
+            /usr/sbin/ktr2-bt-bridge > "$status_dir/bt-bridge.log" 2>&1 </dev/null &
+            bt_wait=0
+            while [ "$bt_wait" -lt 10 ] && [ ! -d /sys/class/bluetooth/hci0 ]; do
+                $BB sleep 0.5
+                bt_wait=$((bt_wait + 1))
+            done
+            if [ -d /sys/class/bluetooth/hci0 ]; then
+                /usr/libexec/bluetooth/bluetoothd --experimental > "$status_dir/bluetoothd.log" 2>&1 </dev/null &
+                status bluetooth "bridge=running hci=hci0 daemon=bluetoothd"
+            else
+                status bluetooth "bridge=started hci=absent daemon=not-started"
+            fi
+        else
+            status bluetooth "device=/dev/stpbt-absent"
+        fi
+    ) &
+fi
+
+# ALSA is independently observable and usable. Select the first real card and
+# create a volatile default configuration so aplay/arecord do not depend on a
+# distro default that points at a nonexistent card after cold boot.
+if [ -r /proc/asound/cards ] && $BB grep -qE '^[[:space:]]*[0-9]+ \[' /proc/asound/cards 2>/dev/null; then
+    audio_card="$($BB awk '/^[[:space:]]*[0-9]+ \[/ {print $1; exit}' /proc/asound/cards)"
+    audio_name="$($BB awk '/^[[:space:]]*[0-9]+ \[/ {sub(/^[^[]*\[/, ""); sub(/].*$/, ""); print; exit}' /proc/asound/cards)"
+    $BB cat /proc/asound/cards > "$status_dir/audio.cards"
+    $BB cat /proc/asound/pcm > "$status_dir/audio.pcm" 2>/dev/null || true
+    playback_pcm="$($BB awk '/playback/ {n++} END {print n + 0}' /proc/asound/pcm 2>/dev/null)"
+    capture_pcm="$($BB awk '/capture/ {n++} END {print n + 0}' /proc/asound/pcm 2>/dev/null)"
+    speaker_state=absent
+    microphone_state=absent
+    [ "$playback_pcm" -gt 0 ] 2>/dev/null && speaker_state=endpoint
+    [ "$capture_pcm" -gt 0 ] 2>/dev/null && microphone_state=endpoint
+    # Route ALSA's default PCM through PipeWire so games/Wine/ALSA apps share
+    # audio cleanly without EBUSY against PipeWire's hw:0,0 sink, while keeping
+    # ctl.!default on hardware card N for amixer/ktr2-volumed.
+    {
+        $BB printf 'pcm.!default {\n    type pipewire\n    playback_node "-1"\n    capture_node "-1"\n}\n'
+        $BB printf 'ctl.!default {\n    type hw\n    card %s\n}\n' "$audio_card"
+    } > "$status_dir/asound.conf"
+    $BB chmod 0644 "$status_dir/asound.conf"
+    if command -v amixer >/dev/null 2>&1; then
+        # If booted from an older init_boot_a before reflashing, rebind oca72xxx I2C amps
+        # while muted so they load /lib/firmware/ocs72xxx_cf.bin cleanly in rootfs.
+        # Check for 'Music' in the loaded profile table (not '^>Music', since default
+        # post-load state is '>Off') so newer init_boot_a boots never unbind needlessly.
+        if [ -r /lib/firmware/ocs72xxx_cf.bin ] && [ -d /sys/bus/i2c/drivers/oca72xxx_pa ] &&
+                ! $BB grep -q 'Music' /sys/bus/i2c/devices/6-0058/profile 2>/dev/null; then
+            amixer -c "$audio_card" cset name='Ext_Speaker_Amp Switch' 0 >> "$status_dir/audio.log" 2>&1 || true
+            amixer -c "$audio_card" cset name='LOL Mux' 'Open' >> "$status_dir/audio.log" 2>&1 || true
+            for oca_dev in 6-0058 6-005b; do
+                $BB printf '%s' "$oca_dev" > /sys/bus/i2c/drivers/oca72xxx_pa/unbind 2>/dev/null || true
+            done
+            $BB sleep 0.3
+            for oca_dev in 6-0058 6-005b; do
+                $BB printf '%s' "$oca_dev" > /sys/bus/i2c/drivers/oca72xxx_pa/bind 2>/dev/null || true
+            done
+            $BB sleep 3.5
+        fi
+        # Route MT6878 Playback_1 (DL0, hw:0,0) -> MT6369 ADDA_DL DAC -> HPL/HPR (Loud DualSPK Playback) -> dual oca72559 speakers.
+        # CRITICAL: LOL Mux MUST stay 'Open' (0) — setting 'LOL Mux' = 'Playback' on MT6369 mutes HPL/HPR output!
+        amixer -c "$audio_card" cset name='ADDA_DL_CH1 DL0_CH1' 1 >> "$status_dir/audio.log" 2>&1 || true
+        amixer -c "$audio_card" cset name='ADDA_DL_CH2 DL0_CH2' 1 >> "$status_dir/audio.log" 2>&1 || true
+        amixer -c "$audio_card" cset name='DAC In Mux' 'Normal Path' >> "$status_dir/audio.log" 2>&1 || true
+        amixer -c "$audio_card" cset name='LOL Mux' 'Open' >> "$status_dir/audio.log" 2>&1 || true
+        amixer -c "$audio_card" cset name='RCV Mux' 'Open' >> "$status_dir/audio.log" 2>&1 || true
+        amixer -c "$audio_card" cset name='HPL Mux' 'Loud DualSPK Playback' >> "$status_dir/audio.log" 2>&1 || true
+        amixer -c "$audio_card" cset name='HPR Mux' 'Loud DualSPK Playback' >> "$status_dir/audio.log" 2>&1 || true
+        # MT6369 analog volume scale is inverted: 0=+8dB, 6=+2dB, 8=0dB, 18=-10dB, 31=MUTE.
+        amixer -c "$audio_card" cset name='Headset Volume' 6,6 >> "$status_dir/audio.log" 2>&1 || true
+        # Ext_Speaker_Amp Switch enables mt6878_mt6369_spk_amp_event() DAPM, which automatically
+        # switches both oca72559 amps to 'Music' on playback and 'Off' on idle via live g_oca72xxx_list.
+        # Never touch oca72xxx_profile_switch_* / oca72xxx_pa_switch_* ALSA kcontrols after an I2C
+        # rebind, as snd-soc-oca72xxx.ko leaves stale private_data pointers in Card 0 kcontrols.
+        amixer -c "$audio_card" cset name='Ext_Speaker_Amp Switch' 1 >> "$status_dir/audio.log" 2>&1 || true
+    fi
+    status audio "card=$audio_card name=$audio_name playback_pcm=$playback_pcm capture_pcm=$capture_pcm speaker=$speaker_state microphone=$microphone_state default_config=$status_dir/asound.conf mixer=probed"
+else
+    status audio "card=absent speaker=not-started microphone=not-started"
+fi
+
+# Keep input and power as separate capabilities. The MT6878 baseline exposes
+# the controller as an evdev device (CONFIG_INPUT_JOYDEV is disabled), so the
+# stable interface is /dev/input/controller rather than a nonexistent js0.
+input_count=0
+input_touch=absent
+input_controller=absent
+input_buttons=absent
+input_power=absent
+for event in /dev/input/event*; do
+    [ -c "$event" ] || continue
+    input_count=$((input_count + 1))
+    event_name="${event##*/}"
+    name="$($BB cat "/sys/class/input/$event_name/device/name" 2>/dev/null || true)"
+    case "$name" in
+        *synaptics*|*Synaptics*|*touch*|*Touch*)
+            $BB rm -f /dev/input/touchscreen
+            $BB ln -s "$event_name" /dev/input/touchscreen 2>/dev/null || true
+            input_touch="$event_name:$name" ;;
+        *KT\ Controller*|*controller*|*Controller*|*joystick*|*Joystick*|*gamepad*|*Gamepad*)
+            $BB rm -f /dev/input/controlle
+            $BB ln -s "$event_name" /dev/input/controller 2>/dev/null || true
+            input_controller="$event_name:$name" ;;
+        *gpio-keys*|*pmic-keys*|*keypad*|*Keyboard*|*keyboard*|*key*|*Key*)
+            $BB rm -f /dev/input/buttons /dev/input/keyboard
+            $BB ln -s "$event_name" /dev/input/buttons 2>/dev/null || true
+            $BB ln -s "$event_name" /dev/input/keyboard 2>/dev/null || true
+            input_buttons="$event_name:$name" ;;
+    esac
+    case "$name" in *power*|*Power*) input_power="$event_name:$name" ;; esac
+done
+controller_api=evdev
+[ -e /dev/input/js0 ] && controller_api=joydev
+status input "event_nodes=$input_count touchscreen=$input_touch controller=$input_controller controller_api=$controller_api buttons=$input_buttons power=$input_power mdev=coldplugged"
+state="$($BB cat /sys/power/state 2>/dev/null || true)"
+mem_sleep="$($BB cat /sys/power/mem_sleep 2>/dev/null || true)"
+wakeup_count=absent
+[ -r /sys/power/wakeup_count ] && wakeup_count=available
+status power "state=$(echo "$state" | $BB tr ' ' ',') mem_sleep=$(echo "$mem_sleep" | $BB tr ' ' ',') wakeup_count=$wakeup_count suspend=explicit-only"
+
+# Prepare the narrow non-root Game Mode device contract after mdev coldplug.
+# KMS card nodes remain root-only; PanVK/dma_heap/input/uinput/audio/hidraw nodes
+# get UID/GID 1000 access so Steam Game Mode and 32-bit WoW64 DXVK (which needs
+# placed dma-buf mmap from system-uncached) run on hardware Mali-G615 PanVK.
+grant_game_session_devices() {
+    $BB mkdir -p /run/user /run/user/1000 || return 1
+    $BB chmod 0711 /run/user || return 1
+    $BB chown 1000:1000 /run/user/1000 || return 1
+    $BB chmod 0700 /run/user/1000 || return 1
+    $BB chmod 0711 /run/ktr2 || return 1
+    for node in /dev/mali0 /dev/dma_heap/system /dev/dma_heap/system-uncached /dev/dri/renderD* /dev/uinput /dev/snd/* /dev/hidraw*; do
+        [ -c "$node" ] || continue
+        $BB chown 0:1000 "$node" || return 1
+        $BB chmod 0660 "$node" || return 1
+    done
+    controller=$($BB readlink -f /dev/input/controller 2>/dev/null || true)
+    case "$controller" in
+        /dev/input/event[0-9]*)
+            $BB chown 0:1000 "$controller" || return 1
+            $BB chmod 0660 "$controller" || return 1 ;;
+    esac
+    for ev in /dev/input/event*; do
+        [ -c "$ev" ] || continue
+        ev_name="${ev##*/}"
+        dev_name="$($BB cat "/sys/class/input/$ev_name/device/name" 2>/dev/null || true)"
+        if [ "$dev_name" = "KTR2 Hotkey Pad" ]; then
+            $BB chown 0:1000 "$ev" || true
+            $BB chmod 0660 "$ev" || true
+        fi
+    done
+    # Expose Q10's /sys/class/leds/lcd-backlight under /sys/class/backlight/lcd-backlight
+    # and grant UID/GID 1000 write access so Steam's Quick Access Brightness slider works natively.
+    if [ -d /sys/class/leds/lcd-backlight ]; then
+        $BB chown 0:1000 /sys/class/leds/lcd-backlight/brightness 2>/dev/null || true
+        $BB chmod 0664 /sys/class/leds/lcd-backlight/brightness 2>/dev/null || true
+        if [ -d /sys/class/backlight ] && [ ! -e /sys/class/backlight/lcd-backlight/max_brightness ]; then
+            $BB mkdir -p /run/ktr2/backlight/lcd-backlight 2>/dev/null || true
+            $BB chmod 0755 /run/ktr2/backlight /run/ktr2/backlight/lcd-backlight 2>/dev/null || true
+            $BB ln -sfn /sys/class/leds/lcd-backlight/brightness /run/ktr2/backlight/lcd-backlight/brightness 2>/dev/null || true
+            $BB ln -sfn /sys/class/leds/lcd-backlight/brightness /run/ktr2/backlight/lcd-backlight/actual_brightness 2>/dev/null || true
+            $BB ln -sfn /sys/class/leds/lcd-backlight/max_brightness /run/ktr2/backlight/lcd-backlight/max_brightness 2>/dev/null || true
+            $BB printf 'raw\n' > /run/ktr2/backlight/lcd-backlight/type 2>/dev/null || true
+            $BB chmod 0644 /run/ktr2/backlight/lcd-backlight/type 2>/dev/null || true
+            $BB mount --bind /run/ktr2/backlight /sys/class/backlight 2>/dev/null || true
+        fi
+    fi
+    # Grant UID 1000 read-only access to Mali-G615 / GED / gpufreqv2 telemetry nodes
+    # so MangoApp's performance overlay displays real GPU load, clock, temp, VRAM & power.
+    for tnode in \
+        /sys/kernel/ged/hal/gpu_utilization \
+        /sys/kernel/ged/hal/current_freqency \
+        /proc/mtk_mali/gpu_utilization \
+        /proc/mtk_mali/gpu_memory \
+        /proc/gpufreqv2/gpufreq_status \
+        /proc/gpufreqv2/gpu_working_opp_table; do
+        [ -e "$tnode" ] && $BB chmod 0444 "$tnode" 2>/dev/null || true
+    done
+    return 0
+}
+
+grant_game_session_devices || $BB printf 'game-session device grant failed\n' >> "$status_dir/modules.log"
+
+# Start ktr2-hotplugd BEFORE ktr2-inputd and Steam so dynamically created
+# /dev/uinput virtual controllers (Steam Input "Microsoft X-Box 360 pad 0/1"),
+# Bluetooth controllers, and USB-C controllers/hidraw devices immediately get
+# /dev/input/eventN (0660 root:1000) and /run/udev/data/c<maj>:<min> metadata
+# (since Q10's GKI kernel lacks devtmpfs and rootfs does not run systemd-udevd).
+if [ -x /usr/sbin/ktr2-hotplugd ]; then
+    /usr/sbin/ktr2-hotplugd > "$status_dir/hotplugd.log" 2>&1 &
+    hotplugd_pid=$!
+    $BB printf 'hotplugd started=1 pid=%s\n' "$hotplugd_pid" >> "$status_dir/input-seat.log"
+fi
+
+# Start ktr2-inputd AFTER mdev coldplug and grant_game_session_devices so no late
+# mdev -s resets KTR2 Hotkey Pad (/dev/input/eventN) back to 0600 root:root, and
+# wait briefly so the virtual hotkey pad exists before Steam scans input devices.
+if [ -x /usr/sbin/ktr2-inputd ]; then
+    (
+        while true; do
+            /usr/sbin/ktr2-inputd >> "$status_dir/inputd.log" 2>&1
+            $BB printf 'ktr2-inputd exited rc=%s; respawning in 1s\n' "$?" >> "$status_dir/inputd.log"
+            $BB sleep 1
+        done
+    ) &
+    inputd_pid=$!
+    $BB printf 'inputd watchdog started=1 pid=%s\n' "$inputd_pid" >> "$status_dir/input-seat.log"
+    $BB sleep 0.4
+fi
+
+$BB echo 'ktr2-rootfs: standalone Linux userspace reached; DRM/Wi-Fi/audio/input/power probes completed' > /dev/kmsg
+$BB uname -a > /run/ktr2-rootfs-status || exit 1
+$BB cat /etc/os-release >> /run/ktr2-rootfs-status || exit 1
+$BB echo 'Local USB console only; password required if explicitly provisioned. SSH disabled.' >> /run/ktr2-rootfs-status
+$BB touch /run/ktr2-rootfs-ready || exit 1
+
+# Harden MT6375 + HL7139 + PD charging protection against high-power car/PD
+# chargers: enforce 10.5V SW OVP (well below MT6375's 14.5V HW cutoff), enable
+# JEITA battery thermal protection, and keep Type-C preferred_role=sink.
+if [ -d /sys/devices/platform/charger ]; then
+    $BB echo 1 > /sys/devices/platform/charger/sw_jeita 2>/dev/null || true
+    $BB echo 10500000 > /sys/devices/platform/charger/sw_ovp_threshold 2>/dev/null || true
+fi
+if [ -w /sys/class/typec/port0/preferred_role ]; then
+    $BB echo sink > /sys/class/typec/port0/preferred_role 2>/dev/null || true
+fi
+
+# Deferred post-boot cleanup of LK-residual unused clocks & power domains so
+# MT6878 SPM can drop 26M/VCORE rails during s2idle without risking early-boot
+# peripheral power-off. Runs after display, VCP, Wi-Fi, audio, and input are up.
+(
+    $BB sleep 15
+    kver="$($BB uname -r 2>/dev/null)"
+    for unused_mod in clk-disable-unused mtk-pm-domain-disable-unused; do
+        ko="/lib/modules/$kver/extra/$unused_mod.ko"
+        if [ -f "$ko" ]; then
+            insmod "$ko" >> "$status_dir/modules.log" 2>&1 &&
+                $BB printf 'loaded late module=%s\n' "$unused_mod" >> "$status_dir/modules.log" || true
+        fi
+    done
+) &
+# Large seed extraction must not delay the recovery display or USB console.
+# The installer independently validates the actual storage mount.
+if [ -x /usr/sbin/ktr2-steam-seed-install ] &&
+        $BB grep -q '^state=mounted ' "$status_dir/steam-storage.status" 2>/dev/null; then
+    /usr/sbin/ktr2-steam-seed-install > "$status_dir/steam-seed.log" 2>&1 &
+fi
+
+# Start and supervise the non-root Steam Game Mode session after the verified seed
+# marker appears. Uses direct /dev/dri/card0 KMS (zero-copy PanVK DMA-BUF PRIME,
+# bypassing Weston) when ktr2-kms-handoff is installed, automatically falling back
+# to Weston nested mode if direct KMS fails repeatedly (touch /run/ktr2/no-respawn to stop).
+(
+    ticks=0
+    while [ "$ticks" -lt 300 ]; do
+        if $BB grep -q '^state=mounted ' "$status_dir/steam-storage.status" 2>/dev/null &&
+                [ -f /run/media/steam/.ktr2/seed-installed ]; then
+            if [ -n "${weston_ui_pid:-}" ] && $BB kill -0 "$weston_ui_pid" 2>/dev/null; then
+                $BB kill "$weston_ui_pid" 2>/dev/null || true
+            fi
+            use_direct=0
+            if [ -x /usr/sbin/ktr2-kms-handoff ] && [ -c /dev/dri/card0 ] && [ ! -f /run/ktr2/force-weston ]; then
+                use_direct=1
+                # If Weston was started during first-boot seed extraction, stop it cleanly
+                # so /dev/dri/card0 DRM master is free for Gamescope direct KMS.
+                if [ -n "${weston_pid:-}" ] && $BB kill -0 "$weston_pid" 2>/dev/null; then
+                    stop_weston || $BB pkill -KILL weston 2>/dev/null || true
+                else
+                    $BB pkill -TERM weston 2>/dev/null || true
+                    $BB sleep 0.5
+                fi
+                set_panel_backlight after-direct-kms || true
+            fi
+            gs_restarts=0
+            direct_fast_fails=0
+            while [ ! -f /run/ktr2/no-respawn ]; do
+                grant_game_session_devices || true
+                if [ "$use_direct" -eq 1 ]; then
+                    $BB printf 'game-session=running mode=direct restarts=%s\n' "$gs_restarts" > "$status_dir/game-session.status"
+                    t0="$($BB date +%s 2>/dev/null || echo 0)"
+                    /usr/sbin/ktr2-game-session --run-direct > "$status_dir/game-session.log" 2>&1
+                    gs_rc=$?
+                    t1="$($BB date +%s 2>/dev/null || echo 0)"
+                    if [ $((t1 - t0)) -lt 8 ]; then
+                        direct_fast_fails=$((direct_fast_fails + 1))
+                    else
+                        direct_fast_fails=0
+                    fi
+                    if [ "$direct_fast_fails" -ge 3 ] && [ -x /usr/bin/weston ]; then
+                        $BB printf 'game-session=direct-fallback-weston restarts=%s\n' "$gs_restarts" > "$status_dir/game-session.status"
+                        $BB mkdir -p /run/user/0 && $BB chmod 0700 /run/user/0
+                        export XDG_RUNTIME_DIR=/run/user/0
+                        start_weston /run/ktr2/weston.log default
+                        $BB sleep 2
+                        use_direct=0
+                    fi
+                else
+                    for socket in /run/user/0/wayland-*; do
+                        [ -S "$socket" ] || continue
+                        $BB chown 0:1000 "$socket" 2>/dev/null || true
+                        $BB chmod 0660 "$socket" 2>/dev/null || true
+                    done
+                    $BB printf 'game-session=running mode=nested restarts=%s\n' "$gs_restarts" > "$status_dir/game-session.status"
+                    /usr/sbin/ktr2-game-session --run-nested > "$status_dir/game-session.log" 2>&1
+                    gs_rc=$?
+                fi
+                gs_restarts=$((gs_restarts + 1))
+                $BB printf 'game-session=exited rc=%s restarts=%s; respawning\n' "$gs_rc" "$gs_restarts" > "$status_dir/game-session.status"
+                [ -f /run/ktr2/no-respawn ] && break
+                $BB sleep 2
+            done
+            exit 0
+        fi
+        $BB sleep 1
+        ticks=$((ticks + 1))
+    done
+    $BB printf 'game-session=not-started reason=steam-seed-timeout\n' > "$status_dir/game-session.status"
+) &
+exit 0

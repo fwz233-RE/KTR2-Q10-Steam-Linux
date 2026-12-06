@@ -1,0 +1,64 @@
+#!/bin/busybox sh
+# Q10 Handheld Sleep / Wake CLI wrapper around ktr2-powerbuttond.
+# Supports true MT6878 hardware s2idle (MTK LPM/SPM + Weston DPMS CRTC0 off)
+# on battery/wall-charger and CRTC-off deep-idle when PC USB debug is attached.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+BB=/bin/busybox
+
+[ "$($BB id -u 2>/dev/null)" = 0 ] || {
+    $BB echo 'ktr2-suspend: root is required' >&2
+    exit 1
+}
+[ -f /run/ktr2-rootfs-ready ] || {
+    $BB echo 'ktr2-suspend: rootfs is not ready' >&2
+    exit 1
+}
+
+if [ "${1:-}" = "--status" ] || [ "${1:-}" = "status" ]; then
+    $BB echo "=== powerbutton.status ==="
+    $BB cat /run/ktr2/powerbutton.status 2>/dev/null || true
+    $BB echo "=== suspend_stats ==="
+    $BB printf 'success=%s fail=%s\n' \
+        "$($BB cat /sys/power/suspend_stats/success 2>/dev/null || $BB echo '?')" \
+        "$($BB cat /sys/power/suspend_stats/fail 2>/dev/null || $BB echo '?')"
+    $BB echo "=== mtk_lpm/spm/system_stat ==="
+    $BB cat /proc/mtk_lpm/spm/system_stat 2>/dev/null || true
+    exit 0
+fi
+
+pid="$($BB pidof ktr2-powerbuttond 2>/dev/null | $BB awk '{print $1}')"
+if [ -z "$pid" ]; then
+    $BB echo 'ktr2-suspend: ktr2-powerbuttond is not running' >&2
+    exit 1
+fi
+
+case "${1:---sleep}" in
+    --wake|wake)
+        kill -USR2 "$pid" || exit 1
+        $BB echo "action=wake pid=$pid time=$($BB date 2>/dev/null || $BB echo unknown)" > /run/ktr2/suspend.last
+        ;;
+    --deep|deep)
+        if [ "${2:-}" = "--rtc" ] && [ -n "${3:-}" ] && [ -w /sys/class/rtc/rtc0/wakealarm ]; then
+            now="$($BB cat /sys/class/rtc/rtc0/since_epoch 2>/dev/null || $BB echo 0)"
+            if [ "$now" -gt 0 ]; then
+                $BB printf '0\n' > /sys/class/rtc/rtc0/wakealarm 2>/dev/null || true
+                $BB printf '%s\n' "$((now + $3))" > /sys/class/rtc/rtc0/wakealarm 2>/dev/null || true
+            fi
+        fi
+        $BB printf 'deep\n' > /run/ktr2/sleep_mode
+        kill -USR1 "$pid" || exit 1
+        $BB echo "action=sleep mode=deep pid=$pid time=$($BB date 2>/dev/null || $BB echo unknown)" > /run/ktr2/suspend.last
+        ;;
+    --light|light)
+        $BB printf 'light\n' > /run/ktr2/sleep_mode
+        kill -USR1 "$pid" || exit 1
+        $BB echo "action=sleep mode=light pid=$pid time=$($BB date 2>/dev/null || $BB echo unknown)" > /run/ktr2/suspend.last
+        ;;
+    --sleep|sleep|*)
+        $BB rm -f /run/ktr2/sleep_mode 2>/dev/null || true
+        kill -USR1 "$pid" || exit 1
+        $BB echo "action=sleep mode=auto pid=$pid time=$($BB date 2>/dev/null || $BB echo unknown)" > /run/ktr2/suspend.last
+        ;;
+esac
+$BB chmod 0600 /run/ktr2/suspend.last 2>/dev/null || true
+exit 0

@@ -1,0 +1,160 @@
+#!/bin/busybox sh
+# ArmadaOS-style Game Mode launcher for Q10. Host candidate only until
+# Steam, gamescope, a writable Steam Home and their dependencies are validated.
+# FEX is needed for x86 games, not for launching the native ARM64 Steam UI.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+BB=/bin/busybox
+PANVK_ROOT=/opt/ktr2/panvk
+if [ -f "$PANVK_ROOT/icd/panfrost_icd.aarch64.json" ] && [ -f "$PANVK_ROOT/lib/libvulkan_panfrost.so" ]; then
+    export LD_LIBRARY_PATH="$PANVK_ROOT/lib"
+    export VK_DRIVER_FILES="$PANVK_ROOT/icd/panfrost_icd.aarch64.json"
+else
+    echo 'Q10 PanVK runtime is unavailable' >&2
+    exit 1
+fi
+case "${1:-}" in
+    --check|--run|--run-direct) mode="$1" ;;
+    *) echo 'Usage: ktr2-game-mode --check | --run | --run-direct' >&2; exit 2 ;;
+esac
+[ "$(id -u)" = 1000 ] || { echo 'Game Mode must run as non-root UID 1000' >&2; exit 1; }
+runtime="${XDG_RUNTIME_DIR:-/run/user/1000}"
+[ -d "$runtime" ] && [ ! -L "$runtime" ] &&
+    [ "$($BB stat -c '%u:%a' "$runtime")" = 1000:700 ] || {
+    echo 'XDG runtime directory must be private and owned by UID 1000' >&2
+    exit 1
+}
+export XDG_RUNTIME_DIR="$runtime"
+if [ "$mode" = --run-direct ]; then
+    unset WAYLAND_DISPLAY
+    [ -S "${KTR2_KMS_HANDOFF_SOCK:-}" ] || {
+        echo 'KMS handoff socket is unavailable' >&2
+        exit 1
+    }
+else
+    socket=""
+    case "${WAYLAND_DISPLAY:-}" in
+        /*)
+            socket="$WAYLAND_DISPLAY"
+            [ "${socket%/*}" = "$runtime" ] || {
+                echo 'Wayland socket must be exported into the user runtime directory' >&2
+                exit 1
+            }
+            WAYLAND_DISPLAY="${socket##*/}" ;;
+        ?*)
+            WAYLAND_DISPLAY="${WAYLAND_DISPLAY}" ;;
+        '')
+            for candidate in "$runtime"/wayland-*; do
+                [ -S "$candidate" ] || continue
+                WAYLAND_DISPLAY="${candidate##*/}"
+                break
+            done ;;
+    esac
+    socket="$runtime/$WAYLAND_DISPLAY"
+    [ -n "$WAYLAND_DISPLAY" ] && [ -S "$socket" ] && [ -w "$socket" ] || {
+        echo 'Accessible parent Wayland socket is unavailable' >&2
+        exit 1
+    }
+    export WAYLAND_DISPLAY
+fi
+GAMESCOPE_RUNTIME=/opt/ktr2/gamescope-runtime
+[ -d "$GAMESCOPE_RUNTIME/lib/aarch64-linux-gnu" ] || {
+    echo 'gamescope private runtime is unavailable' >&2
+    exit 1
+}
+export LD_LIBRARY_PATH="$PANVK_ROOT/lib:$GAMESCOPE_RUNTIME/lib/aarch64-linux-gnu"
+[ -x /usr/bin/gamescope ] || { echo 'gamescope is not installed' >&2; exit 1; }
+STEAM_HOME="${STEAM_HOME:-/run/media/steam/home/ktr2}"
+STEAM_ROOT="${STEAM_ROOT:-$STEAM_HOME/.local/share/Steam}"
+export HOME="$STEAM_HOME"
+steam_bin="$STEAM_ROOT/steamrtarm64/steam"
+[ -x "$steam_bin" ] || { echo "native ARM64 Steam is not installed: $steam_bin" >&2; exit 1; }
+[ -d "$STEAM_ROOT" ] && [ -w "$STEAM_ROOT" ] || {
+    echo "Steam root is not writable: $STEAM_ROOT" >&2
+    exit 1
+}
+command -v vulkaninfo >/dev/null 2>&1 || { echo 'vulkaninfo is unavailable' >&2; exit 1; }
+if ! vulkan_summary="$($BB timeout -k 2 15 vulkaninfo --summary 2>&1)"; then
+    printf 'Vulkan probe failed: %s\n' "$vulkan_summary" >&2
+    exit 1
+fi
+printf '%s\n' "$vulkan_summary" | $BB grep -Fq 'DRIVER_ID_MESA_PANVK' || {
+    echo 'PanVK hardware driver is not enumerated; refusing Game Mode' >&2
+    exit 1
+}
+printf '%s\n' "$vulkan_summary" | $BB grep -Fq 'Mali-G615 MC2' || {
+    echo 'Q10 Mali-G615 MC2 is not enumerated; refusing Game Mode' >&2
+    exit 1
+}
+[ -r /dev/input/controller ] || { echo 'KT Controller is not readable' >&2; exit 1; }
+[ -w /dev/uinput ] || { echo 'uinput is not writable' >&2; exit 1; }
+[ -x /usr/sbin/ktr2-steam-client ] || { echo 'Steam child launcher is unavailable' >&2; exit 1; }
+[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || { echo 'Session D-Bus is unavailable' >&2; exit 1; }
+command -v Xwayland >/dev/null 2>&1 || { echo 'Xwayland is unavailable' >&2; exit 1; }
+if [ "$mode" = --check ]; then
+    printf 'game-mode=prerequisites-passed ui_validated=1 socket=%s controller=%s output=1620x1080 render=1080x720\n' \
+        "$WAYLAND_DISPLAY" /dev/input/controller
+    exit 0
+fi
+export STEAM_HOME STEAM_ROOT
+export LANG=C.UTF-8 LC_ALL=C.UTF-8
+export MESA_SHADER_CACHE_DIR="$STEAM_HOME/.cache/mesa_shader_cache"
+$BB mkdir -p "$MESA_SHADER_CACHE_DIR" 2>/dev/null || export MESA_SHADER_CACHE_DISABLE=true
+# Start user PipeWire + WirePlumber + pipewire-pulse inside this session's private
+# XDG_RUNTIME_DIR so Steam UI sounds, games, gamescope, and Quick Access volume
+# control all share Q10's audio output without ALSA EBUSY conflicts.
+if command -v pipewire >/dev/null 2>&1 && command -v pipewire-pulse >/dev/null 2>&1; then
+    export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR"
+    export PULSE_RUNTIME_PATH="$XDG_RUNTIME_DIR/pulse"
+    export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
+    pipewire >"$XDG_RUNTIME_DIR/pipewire.log" 2>&1 </dev/null &
+    $BB sleep 0.4
+    if command -v wireplumber >/dev/null 2>&1; then
+        wireplumber >"$XDG_RUNTIME_DIR/wireplumber.log" 2>&1 </dev/null &
+    fi
+    pipewire-pulse >"$XDG_RUNTIME_DIR/pipewire-pulse.log" 2>&1 </dev/null &
+    $BB sleep 0.6
+fi
+# Start session-side SteamOSManager1 D-Bus service so Steam Quick Access TDP Limit,
+# Manual GPU Clock, Performance Profiles, and pure-handheld SessionManagement1 work.
+if [ -x /usr/sbin/ktr2-steamos-manager ]; then
+    /usr/sbin/ktr2-steamos-manager --session >"$XDG_RUNTIME_DIR/steamos-session.log" 2>&1 </dev/null &
+fi
+export ENABLE_GAMESCOPE_WSI=1
+export PANVK_WSI_SW_CACHED=1
+export PANVK_KBASE_KCPU_SYNC=1
+export PANVK_KBASE_GPU_SEMAPHORE_WAITS=1
+export PANVK_CSF_DESC_DIRTY=1
+export PANVK_CMD_SLAB_CACHE=1
+export PANVK_OVERLAP=1
+export PANVK_PRELOAD_BARRIER_TRACK=1
+export PANVK_DESC_POOL_HINT=1
+export PANVK_CS_FLUSH_USED=1
+export MESA_VK_WSI_PRESENT_MODE=mailbox
+# Clear orphaned Steam SHM and SysV IPC files from prior killed sessions so
+# Chromium's tile cache and mangoapp's message queue always start clean.
+$BB rm -f /dev/shm/u1000-Shm_* /dev/shm/.com.valvesoftware.* 2>/dev/null || true
+$BB rm -rf /dev/shm/ktr2-sysvipc/* 2>/dev/null || true
+if [ -r /usr/lib/aarch64-linux-gnu/libktr2_sysvipc.so ]; then
+    export LD_PRELOAD="/usr/lib/aarch64-linux-gnu/libktr2_sysvipc.so${LD_PRELOAD:+:$LD_PRELOAD}"
+elif [ -r /run/ktr2/libktr2_sysvipc.so ]; then
+    export LD_PRELOAD="/run/ktr2/libktr2_sysvipc.so${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
+MANGO_ARGS=""
+if [ -x /usr/bin/mangoapp ]; then
+    export MANGOHUD_CONFIGFILE="$XDG_RUNTIME_DIR/mangoapp.conf"
+    if [ ! -f "$MANGOHUD_CONFIGFILE" ]; then
+        printf 'no_display\n' > "$MANGOHUD_CONFIGFILE" 2>/dev/null || true
+    fi
+    MANGO_ARGS="--mangoapp"
+fi
+if [ "$mode" = --run-direct ]; then
+    GS_BACKEND_ARGS="--backend ktr2kms"
+    GS_REFRESH_ARGS=""
+else
+    GS_BACKEND_ARGS=""
+    GS_REFRESH_ARGS="-r 60"
+fi
+if command -v taskset >/dev/null 2>&1; then
+    exec taskset -c 6 /usr/bin/gamescope $GS_BACKEND_ARGS -e -f --xwayland-count 2 --disable-color-management --force-vulkan-realtime --force-orientation right -W 1620 -H 1080 -w 1080 -h 720 $GS_REFRESH_ARGS --default-touch-mode 1 --touch-gestures $MANGO_ARGS -- /usr/sbin/ktr2-steam-client
+fi
+exec /usr/bin/gamescope $GS_BACKEND_ARGS -e -f --xwayland-count 2 --disable-color-management --force-vulkan-realtime --force-orientation right -W 1620 -H 1080 -w 1080 -h 720 $GS_REFRESH_ARGS --default-touch-mode 1 --touch-gestures $MANGO_ARGS -- /usr/sbin/ktr2-steam-client

@@ -1,0 +1,147 @@
+#!/bin/busybox sh
+# Runtime Wi-Fi control for the stock MT6878 conninfra stack.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+BB=/bin/busybox
+STATUS=/run/ktr2/wifi.status
+LOG=/run/ktr2/wifi.log
+
+find_iface() {
+    if [ -e /sys/class/net/wlan0 ]; then
+        printf 'wlan0\n'
+        return 0
+    fi
+    if command -v iw >/dev/null 2>&1; then
+        iface="$(iw dev 2>/dev/null | $BB awk '$1 == "Interface" && $2 !~ /^p2p/ {print $2; exit}')"
+        if [ -n "$iface" ]; then
+            printf '%s\n' "$iface"
+            return 0
+        fi
+    fi
+    for entry in /sys/class/net/wlan*; do
+        [ -e "$entry" ] || continue
+        printf '%s\n' "${entry##*/}"
+        return 0
+    done
+    return 1
+}
+
+power_on() {
+    [ "$($BB cat /sys/module/wlan_drv_gen4m_6878/initstate 2>/dev/null)" = live ] || {
+        $BB printf 'power-on=blocked reason=wlan-module-not-live\n' >> "$LOG"
+        return 1
+    }
+    if find_iface >/dev/null 2>&1; then
+        return 0
+    fi
+    [ -c /dev/wmtWifi ] || {
+        $BB printf 'power-on=failed reason=wmtWifi-missing\n' >> "$LOG"
+        return 1
+    }
+    $BB printf 1 > /dev/wmtWifi 2>>"$LOG" || return 1
+    return 0
+}
+
+up() {
+    command -v rfkill >/dev/null 2>&1 && rfkill unblock all >> "$LOG" 2>&1 || true
+    power_on || {
+        $BB printf 'interface=absent power=failed\n' > "$STATUS"
+        return 1
+    }
+    iface=""
+    ticks=0
+    while [ "$ticks" -lt 15 ] && [ -z "$iface" ]; do
+        iface="$(find_iface || true)"
+        [ -n "$iface" ] || $BB sleep 1
+        ticks=$((ticks + 1))
+    done
+    [ -n "$iface" ] || {
+        $BB printf 'interface=absent power=failed\n' > "$STATUS"
+        return 1
+    }
+    command -v iw >/dev/null 2>&1 && iw reg set CN >> "$LOG" 2>&1 || true
+    ip link set "$iface" up >> "$LOG" 2>&1 || return 1
+    command -v iw >/dev/null 2>&1 && iw dev "$iface" set power_save off >> "$LOG" 2>&1 || true
+    $BB printf 'interface=%s operstate=%s power=on\n' "$iface" \
+        "$($BB cat "/sys/class/net/$iface/operstate" 2>/dev/null || echo unknown)" > "$STATUS"
+    return 0
+}
+
+stop_wifi_daemons() {
+    iface="$1"
+    if [ -r /run/ktr2/wpa-cli.pid ]; then
+        old_cli="$($BB cat /run/ktr2/wpa-cli.pid 2>/dev/null || true)"
+        [ -n "$old_cli" ] && $BB kill "$old_cli" 2>/dev/null || true
+        $BB rm -f /run/ktr2/wpa-cli.pid
+    fi
+    if [ -r /run/ktr2/dhclient.pid ]; then
+        old_dhcp="$($BB cat /run/ktr2/dhclient.pid 2>/dev/null || true)"
+        [ -n "$old_dhcp" ] && $BB kill "$old_dhcp" 2>/dev/null || true
+        $BB rm -f /run/ktr2/dhclient.pid
+    fi
+    wpa_cli -i "$iface" terminate >> "$LOG" 2>&1 || true
+    $BB rm -f "/run/wpa_supplicant/$iface" 2>/dev/null || true
+}
+
+start_wpa_with_hook() {
+    iface="$1"
+    config="$2"
+    stop_wifi_daemons "$iface"
+    wpa_supplicant -B -i "$iface" -c "$config" >> "$LOG" 2>&1 || return 1
+    if [ -x /usr/sbin/ktr2-wifi-dhcp-hook ] && command -v wpa_cli >/dev/null 2>&1; then
+        wpa_cli -B -i "$iface" -P /run/ktr2/wpa-cli.pid -a /usr/sbin/ktr2-wifi-dhcp-hook >> "$LOG" 2>&1 || true
+    fi
+    $BB printf 'interface=%s wpa=started dhcp=wpa-hook\n' "$iface" > "$STATUS"
+    return 0
+}
+
+case "${1:-}" in
+    --status)
+        iface="$(find_iface || true)"
+        [ -r "$STATUS" ] && $BB cat "$STATUS" || $BB printf 'interface=%s\n' "${iface:-absent}"
+        [ -n "$iface" ] && ip -brief address show "$iface" 2>/dev/null || true
+        [ -n "$iface" ] && wpa_cli -i "$iface" status 2>/dev/null | $BB grep -E '^(ssid|wpa_state|ip_address|freq)=' || true
+        ;;
+    --up)
+        $BB mkdir -p /run/ktr2 || exit 1
+        up
+        ;;
+    --connect)
+        config="${2:-}"
+        case "$config" in
+            /run/*|/tmp/*) ;;
+            *) echo 'Use a wpa_supplicant config under /run or /tmp' >&2; exit 2 ;;
+        esac
+        [ -r "$config" ] || { echo 'Wi-Fi config is not readable' >&2; exit 2; }
+        $BB mkdir -p /run/ktr2 || exit 1
+        up || exit 1
+        iface="$(find_iface)"
+        command -v wpa_supplicant >/dev/null 2>&1 || exit 1
+        start_wpa_with_hook "$iface" "$config" || exit 1
+        ;;
+    --save-connect)
+        ssid="${2:-}"
+        psk="${3:-}"
+        [ -n "$ssid" ] && [ -n "$psk" ] || { echo 'Usage: ktr2-wifi --save-connect <SSID> <PASSWORD>' >&2; exit 2; }
+        $BB mkdir -p /run/ktr2 || exit 1
+        if [ -d /run/media/steam/.ktr2 ]; then
+            target=/run/media/steam/.ktr2/wpa_supplicant.conf
+        else
+            target=/run/ktr2/wpa_supplicant.conf
+        fi
+        {
+            $BB printf 'ctrl_interface=/run/wpa_supplicant\n'
+            $BB printf 'country=CN\n'
+            $BB printf 'update_config=0\n'
+            $BB printf 'pmf=1\n'
+            wpa_passphrase "$ssid" "$psk" | $BB grep -v '#psk='
+        } > "$target"
+        $BB chmod 0600 "$target"
+        up || exit 1
+        iface="$(find_iface)"
+        start_wpa_with_hook "$iface" "$target" || exit 1
+        ;;
+    *)
+        echo 'Usage: ktr2-wifi --status | --up | --connect /run/.../wpa.conf | --save-connect <SSID> <PASSWORD>' >&2
+        exit 2
+        ;;
+esac

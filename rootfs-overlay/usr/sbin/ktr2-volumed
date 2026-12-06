@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""
+ktr2-volumed — Hardware volume button, MT6369 unmute guard & 3.5mm jack daemon for Q10.
+
+1. Volume buttons (PipeWire / WirePlumber):
+   Q10 splits its physical volume buttons across separate evdev nodes without
+   hardware EV_REP autorepeat:
+     - gpio-keys                  -> KEY_VOLUMEDOWN (114)
+     - mtk-pmic-keys              -> KEY_VOLUMEUP   (115)
+     - mt6878-mt6369 Headset Jack -> KEY_VOLUMEDOWN (114), KEY_VOLUMEUP (115)
+
+2. MT6369 POST_PMD Hardware Auto-Mute Guard:
+   MT6369's kernel driver (mt_hp_mute_event / mt_lo_event) writes 0x1f (31 = MUTE)
+   directly into ZCD_CON1 (Lineout Volume) and ZCD_CON2/3 (Headset Volume) ~5s
+   after every audio stream stops (DAPM POST_PMD), and never restores them when
+   the next stream opens because Linux PipeWire does not invoke Android AudioHAL.
+   Also MT6369's analog gain scale is inverted: 0 = +8 dB, 6 = +2 dB, 8 = 0 dB,
+   18 = -10 dB, 31 = MUTE.
+   This daemon watches /dev/snd/controlC0 via zero-fork ALSA ioctls and re-arms
+   Lineout Volume / Headset Volume whenever DAPM resets them to > 18 (31), while
+   staying idle during handheld sleep (/run/ktr2/sleeping).
+
+3. 3.5mm Headphone Jack Auto-Switching:
+   Monitors SW_HEADPHONE_INSERT (EV_SW code 2) on mt6878-mt6369 Headset Jack and
+   automatically disables Ext_Speaker_Amp Switch when 3.5mm headphones are plugged
+   in, restoring dual oca72559 speakers when unplugged.
+"""
+import fcntl
+import glob
+import os
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+EV_KEY = 1
+EV_SW = 5
+SW_HEADPHONE_INSERT = 2
+KEY_MUTE = 113
+KEY_VOLUMEDOWN = 114
+KEY_VOLUMEUP = 115
+WATCH_KEYS = (KEY_MUTE, KEY_VOLUMEDOWN, KEY_VOLUMEUP)
+
+# struct input_event on 64-bit Linux: timeval (16B) + type (H) + code (H) + value (i) = 24 bytes
+EVENT_FMT = "llHHi"
+EVENT_SIZE = struct.calcsize(EVENT_FMT)
+
+# ARM64 LP64 ALSA control ioctls (verified against <sound/asound.h>)
+SNDRV_CTL_IOCTL_ELEM_READ = 0xC4C85512
+SNDRV_CTL_IOCTL_ELEM_WRITE = 0xC4C85513
+SND_CTL_ELEM_VALUE_SIZE = 1224
+SND_CTL_VALUE_INT_OFF = 72  # offsetof(struct snd_ctl_elem_value, value.integer.value)
+
+# MT6369 HPL/HPR Mux enum indices (verified against snd-soc-mt6369):
+#   0 = 'Open', 2 = 'Audio Playback' (3.5mm headphones), 5 = 'Loud DualSPK Playback' (dual oca72559 amps)
+# CRITICAL: LOL Mux MUST stay 0 ('Open'); setting LOL Mux to 'Playback' (2) mutes HPL/HPR output!
+HPLR_MUX_OPEN = 0
+HPLR_MUX_HEADPHONE = 2
+HPLR_MUX_DUAL_SPEAKER = 5
+LOL_MUX_OPEN = 0
+
+# Inverted MT6369 analog gain: 0 = +8dB, 6 = +2dB, 8 = 0dB, 18 = -10dB, 31 = MUTE
+SPEAKER_LINEOUT_GAIN = 6   # Unused while LOL Mux = Open (kept for status compatibility)
+SPEAKER_HEADSET_GAIN = 6   # +2 dB: loud, clean stereo feed into dual oca72559 speaker amps
+HEADPHONE_HEADSET_GAIN = 8 #  0 dB: comfortable level for 3.5mm headphones
+MT6369_MAX_UNMUTED = 18    # > 18 (i.e. 31 / 0x1f) means hardware-muted by POST_PMD
+
+STEP_PCT = "5%"
+HOLD_DELAY_S = 0.40
+REPEAT_INTERVAL_S = 0.12
+GUARD_POLL_S = 0.25
+STATUS_FILE = "/run/ktr2/volume.status"
+AUDIO_READY_FILE = "/run/ktr2/audio.status"
+SLEEPING_FILE = "/run/ktr2/sleeping"
+STEAM_HOME = "/run/media/steam/home/ktr2"
+
+RUNNING = True
+
+
+def _stop(_signum, _frame):
+    global RUNNING
+    RUNNING = False
+
+
+def probe_input_devices():
+    """Return list of (fd, path, name, keys, has_hp_sw) for relevant evdev nodes."""
+    found = []
+    for path in sorted(glob.glob("/dev/input/event*")):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            nbuf = bytearray(128)
+            fcntl.ioctl(fd, 0x80804506, nbuf)  # EVIOCGNAME(128)
+            name = nbuf.split(b"\x00", 1)[0].decode("utf-8", "ignore")
+            kbuf = bytearray(96)  # 768 key bits
+            try:
+                fcntl.ioctl(fd, 0x80604521, kbuf)  # EVIOCGBIT(EV_KEY, 96)
+                keys = [c for c in WATCH_KEYS if kbuf[c // 8] & (1 << (c % 8))]
+            except OSError:
+                keys = []
+            has_hp_sw = False
+            try:
+                swcap = bytearray(4)
+                fcntl.ioctl(fd, 0x80044525, swcap)  # EVIOCGBIT(EV_SW, 4)
+                if swcap[0] & (1 << SW_HEADPHONE_INSERT):
+                    has_hp_sw = True
+            except OSError:
+                pass
+            if keys or has_hp_sw:
+                found.append((fd, path, name, keys, has_hp_sw))
+            else:
+                os.close(fd)
+        except OSError:
+            os.close(fd)
+    return found
+
+
+def read_hp_switch_state(fd):
+    """Query current SW_HEADPHONE_INSERT state via EVIOCGSW."""
+    try:
+        swval = bytearray(4)
+        fcntl.ioctl(fd, 0x8004451B, swval)  # EVIOCGSW(4)
+        return bool(swval[0] & (1 << SW_HEADPHONE_INSERT))
+    except OSError:
+        return False
+
+
+def find_pipewire_runtime():
+    """Locate the active UID 1000 runtime directory hosting pipewire-0."""
+    candidates = sorted(
+        glob.glob("/run/ktr2/game-session.*"),
+        key=lambda p: os.path.getmtime(p) if os.path.isdir(p) else 0,
+        reverse=True,
+    )
+    candidates.append("/run/user/1000")
+    for d in candidates:
+        if os.path.isdir(d) and os.path.exists(os.path.join(d, "pipewire-0")):
+            return d
+    return None
+
+
+def run_wpctl(args):
+    runtime = find_pipewire_runtime()
+    if not runtime:
+        return None
+    env = {
+        "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": STEAM_HOME,
+        "XDG_RUNTIME_DIR": runtime,
+        "PIPEWIRE_RUNTIME_DIR": runtime,
+        "PULSE_RUNTIME_PATH": os.path.join(runtime, "pulse"),
+    }
+    cmd = [
+        "/usr/bin/setpriv",
+        "--reuid=1000",
+        "--regid=1000",
+        "--clear-groups",
+        "/usr/bin/wpctl",
+    ] + args
+    try:
+        res = subprocess.run(
+            cmd, env=env, capture_output=True, text=True, timeout=2.0
+        )
+        return res.stdout.strip()
+    except Exception:
+        return None
+
+
+def run_amixer(card, args):
+    try:
+        return subprocess.run(
+            ["/usr/bin/amixer", "-c", str(card)] + args,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except Exception:
+        return None
+
+
+class MT6369AudioGuard:
+    """Zero-fork ALSA control guard against MT6369 POST_PMD 0x1f auto-mute."""
+
+    def __init__(self):
+        self.card = 0
+        self.ctl_fd = -1
+        self.numid_hp = None
+        self.numid_hpl = None
+        self.numid_hpr = None
+        self.numid_lol = None
+        self.hp_plugged = False
+        self.was_sleeping = False
+        self.rearm_count = 0
+        self.ready = False
+
+    def _resolve_numid(self, name):
+        res = run_amixer(self.card, ["cget", f"name={name}"])
+        if not res or res.returncode != 0:
+            return None
+        m = re.search(r"numid=(\d+)", res.stdout)
+        return int(m.group(1)) if m else None
+
+    def ensure_ready(self):
+        if self.ready and self.ctl_fd >= 0:
+            return True
+        # Wait until ktr2-rcS finishes initial ALSA & oca72xxx firmware setup
+        if not os.path.exists(AUDIO_READY_FILE):
+            return False
+        ctl_path = f"/dev/snd/controlC{self.card}"
+        if not os.path.exists(ctl_path):
+            return False
+        if self.numid_hp is None:
+            self.numid_hp = self._resolve_numid("Headset Volume")
+        if self.numid_hpl is None:
+            self.numid_hpl = self._resolve_numid("HPL Mux")
+        if self.numid_hpr is None:
+            self.numid_hpr = self._resolve_numid("HPR Mux")
+        if self.numid_lol is None:
+            self.numid_lol = self._resolve_numid("LOL Mux")
+        if self.numid_hp is None:
+            return False
+        if self.ctl_fd < 0:
+            try:
+                self.ctl_fd = os.open(ctl_path, os.O_RDWR | os.O_CLOEXEC)
+            except OSError:
+                return False
+        self.ready = True
+        self.apply_route(self.hp_plugged)
+        return True
+
+    def _read_pair(self, numid):
+        buf = bytearray(SND_CTL_ELEM_VALUE_SIZE)
+        struct.pack_into("<I", buf, 0, numid)
+        fcntl.ioctl(self.ctl_fd, SNDRV_CTL_IOCTL_ELEM_READ, buf)
+        return struct.unpack_from("<qq", buf, SND_CTL_VALUE_INT_OFF)
+
+    def _write_pair(self, numid, v0, v1):
+        buf = bytearray(SND_CTL_ELEM_VALUE_SIZE)
+        struct.pack_into("<I", buf, 0, numid)
+        struct.pack_into("<qq", buf, SND_CTL_VALUE_INT_OFF, v0, v1)
+        fcntl.ioctl(self.ctl_fd, SNDRV_CTL_IOCTL_ELEM_WRITE, buf)
+
+    def _read_enum(self, numid):
+        buf = bytearray(SND_CTL_ELEM_VALUE_SIZE)
+        struct.pack_into("<I", buf, 0, numid)
+        fcntl.ioctl(self.ctl_fd, SNDRV_CTL_IOCTL_ELEM_READ, buf)
+        return struct.unpack_from("<I", buf, SND_CTL_VALUE_INT_OFF)[0]
+
+    def _write_enum(self, numid, val):
+        buf = bytearray(SND_CTL_ELEM_VALUE_SIZE)
+        struct.pack_into("<I", buf, 0, numid)
+        struct.pack_into("<I", buf, SND_CTL_VALUE_INT_OFF, int(val))
+        fcntl.ioctl(self.ctl_fd, SNDRV_CTL_IOCTL_ELEM_WRITE, buf)
+
+    def _set_oca_pa(self, enable):
+        """Manage oca72559 PAs via live I2C sysfs (never ALSA oca72xxx_* kcontrols).
+
+        Unbinding/rebinding oca72xxx_pa in ktr2-rcS (for older init_boot_a without
+        ocs72xxx_cf.bin) frees the old struct oca72xxx while Card 0's oca72xxx_*
+        ALSA kcontrols keep dangling private_data pointers (slab UAF -> NULL+0x70
+        kernel panic). In speaker mode, mt6878_mt6369_spk_amp_event() DAPM already
+        switches both amps between 'Music' (POST_PMU) and 'Off' (PRE_PMD) cleanly
+        via the live g_oca72xxx_list whenever Ext_Speaker_Amp Switch is on.
+        """
+        if enable:
+            return
+        for dev in ("6-0058", "6-005b"):
+            path = f"/sys/bus/i2c/devices/{dev}/profile"
+            try:
+                with open(path, "w") as f:
+                    f.write("Off\n")
+            except OSError:
+                pass
+
+    def _target_hplr_mux(self):
+        return HPLR_MUX_HEADPHONE if self.hp_plugged else HPLR_MUX_DUAL_SPEAKER
+
+    def _set_hplr_mux(self, target_idx, target_name):
+        """Switch HPL/HPR Mux cleanly through Open (0) when changing modes.
+
+        MT6369's mt_hp_event() only executes mtk_hp_dual_spk_enable() / mtk_hp_enable()
+        when dev_counter[DEV_HP] drops to 0 and rises back to 1. Switching directly
+        from 'Audio Playback' (2) <-> 'Loud DualSPK Playback' (5) skips the re-enable.
+        """
+        need_switch = True
+        if self.ctl_fd >= 0 and self.numid_hpl is not None and self.numid_hpr is not None:
+            try:
+                cur_l = self._read_enum(self.numid_hpl)
+                cur_r = self._read_enum(self.numid_hpr)
+                if cur_l == target_idx and cur_r == target_idx:
+                    need_switch = False
+            except OSError:
+                pass
+        if not need_switch:
+            return
+        run_amixer(self.card, ["cset", "name=HPL Mux", "Open"])
+        run_amixer(self.card, ["cset", "name=HPR Mux", "Open"])
+        time.sleep(0.05)
+        run_amixer(self.card, ["cset", "name=HPL Mux", target_name])
+        run_amixer(self.card, ["cset", "name=HPR Mux", target_name])
+
+    def target_gains(self):
+        if self.hp_plugged:
+            return (SPEAKER_LINEOUT_GAIN, HEADPHONE_HEADSET_GAIN)
+        return (SPEAKER_LINEOUT_GAIN, SPEAKER_HEADSET_GAIN)
+
+    def apply_route(self, hp_plugged):
+        self.hp_plugged = bool(hp_plugged)
+        if os.path.exists(SLEEPING_FILE):
+            return
+        if not self.ready:
+            return
+        _lo_g, hp_g = self.target_gains()
+        if self.hp_plugged:
+            self._set_oca_pa(False)
+            run_amixer(self.card, ["cset", "name=Ext_Speaker_Amp Switch", "0"])
+            run_amixer(self.card, ["cset", "name=DAC In Mux", "Normal Path"])
+            run_amixer(self.card, ["cset", "name=LOL Mux", "Open"])
+            run_amixer(self.card, ["cset", "name=RCV Mux", "Open"])
+            self._set_hplr_mux(HPLR_MUX_HEADPHONE, "Audio Playback")
+        else:
+            run_amixer(self.card, ["cset", "name=DAC In Mux", "Normal Path"])
+            run_amixer(self.card, ["cset", "name=LOL Mux", "Open"])
+            run_amixer(self.card, ["cset", "name=RCV Mux", "Open"])
+            self._set_hplr_mux(HPLR_MUX_DUAL_SPEAKER, "Loud DualSPK Playback")
+            run_amixer(self.card, ["cset", "name=Ext_Speaker_Amp Switch", "1"])
+            self._set_oca_pa(True)
+        try:
+            if self.numid_hp is not None:
+                self._write_pair(self.numid_hp, hp_g, hp_g)
+        except OSError:
+            pass
+
+    def tick(self):
+        sleeping = os.path.exists(SLEEPING_FILE)
+        if sleeping:
+            if not self.was_sleeping and self.ready and self.ctl_fd >= 0:
+                self._set_oca_pa(False)
+            self.was_sleeping = True
+            return False
+        if not self.ensure_ready():
+            return False
+        if self.was_sleeping:
+            self.was_sleeping = False
+            self.apply_route(self.hp_plugged)
+            self.rearm_count += 1
+            return True
+
+        rearmed = False
+        _lo_g, hp_g = self.target_gains()
+        try:
+            # Guard LOL Mux: MUST remain Open (0) or MT6369 mutes HPL/HPR output
+            if self.numid_lol is not None and self._read_enum(self.numid_lol) != LOL_MUX_OPEN:
+                self._write_enum(self.numid_lol, LOL_MUX_OPEN)
+                rearmed = True
+            # Guard HPL/HPR Mux against unexpected resets
+            target_mux = self._target_hplr_mux()
+            if (
+                self.numid_hpl is not None
+                and self.numid_hpr is not None
+                and (
+                    self._read_enum(self.numid_hpl) != target_mux
+                    or self._read_enum(self.numid_hpr) != target_mux
+                )
+            ):
+                self.apply_route(self.hp_plugged)
+                rearmed = True
+            # Guard Headset Volume against MT6369 POST_PMD 0x1f auto-mute
+            if self.numid_hp is not None:
+                h0, h1 = self._read_pair(self.numid_hp)
+                if h0 > MT6369_MAX_UNMUTED or h1 > MT6369_MAX_UNMUTED:
+                    self._write_pair(self.numid_hp, hp_g, hp_g)
+                    rearmed = True
+        except OSError:
+            self.close()
+            self.ready = False
+            return False
+
+        if rearmed:
+            self.rearm_count += 1
+        return rearmed
+
+    def close(self):
+        if self.ctl_fd >= 0:
+            try:
+                os.close(self.ctl_fd)
+            except OSError:
+                pass
+            self.ctl_fd = -1
+
+
+def write_status(devs, guard, last_vol=None):
+    try:
+        dev_str = ",".join(f"{os.path.basename(p)}:{n}" for _, p, n, _, _ in devs)
+        lo_g, hp_g = guard.target_gains()
+        mode = "headphone" if guard.hp_plugged else "speaker"
+        line = (
+            f"devices={dev_str} route={mode} lo_gain={lo_g} hp_gain={hp_g} "
+            f"guard_ready={int(guard.ready)} rearmed={guard.rearm_count}"
+        )
+        if last_vol:
+            line += f" last={last_vol}"
+        with open(STATUS_FILE, "w") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def apply_key(code, devs, guard):
+    if code == KEY_VOLUMEUP:
+        guard.tick()
+        run_wpctl(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+        run_wpctl(["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", f"{STEP_PCT}+"])
+    elif code == KEY_VOLUMEDOWN:
+        guard.tick()
+        run_wpctl(["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", f"{STEP_PCT}-"])
+    elif code == KEY_MUTE:
+        run_wpctl(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+    else:
+        return
+    vol = run_wpctl(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+    if vol:
+        write_status(devs, guard, vol)
+
+
+def main():
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    devs = probe_input_devices()
+    if not devs:
+        sys.stderr.write("ktr2-volumed: no evdev devices with volume/jack found\n")
+        return 1
+
+    guard = MT6369AudioGuard()
+    hp_fds = set()
+    for fd, _path, _name, _keys, has_hp_sw in devs:
+        if has_hp_sw:
+            hp_fds.add(fd)
+            if read_hp_switch_state(fd):
+                guard.hp_plugged = True
+
+    guard.tick()
+    last_vol = None
+    write_status(devs, guard, last_vol)
+    fd_map = {fd: path for fd, path, _, _, _ in devs}
+    # key_code -> next_repeat_monotonic_time (for software hold repeat)
+    held = {}
+    next_guard = time.monotonic() + GUARD_POLL_S
+
+    try:
+        while RUNNING:
+            now = time.monotonic()
+            timeout = max(0.01, next_guard - now)
+            if held:
+                earliest = min(held.values())
+                timeout = min(timeout, max(0.01, earliest - now))
+
+            try:
+                rlist, _, _ = select.select(list(fd_map.keys()), [], [], timeout)
+            except InterruptedError:
+                continue
+
+            now = time.monotonic()
+            for fd in rlist:
+                while True:
+                    try:
+                        data = os.read(fd, EVENT_SIZE * 16)
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    for off in range(0, len(data) - EVENT_SIZE + 1, EVENT_SIZE):
+                        _sec, _usec, ev_type, code, val = struct.unpack_from(
+                            EVENT_FMT, data, off
+                        )
+                        if ev_type == EV_SW and code == SW_HEADPHONE_INSERT and fd in hp_fds:
+                            guard.apply_route(bool(val))
+                            write_status(devs, guard, last_vol)
+                            continue
+                        if ev_type != EV_KEY or code not in WATCH_KEYS:
+                            continue
+                        if val == 1:  # Key press
+                            apply_key(code, devs, guard)
+                            if code in (KEY_VOLUMEUP, KEY_VOLUMEDOWN):
+                                held[code] = time.monotonic() + HOLD_DELAY_S
+                        elif val == 2:  # Hardware autorepeat (if ever enabled)
+                            apply_key(code, devs, guard)
+                            if code in held:
+                                held[code] = time.monotonic() + REPEAT_INTERVAL_S
+                        elif val == 0:  # Key release
+                            held.pop(code, None)
+
+            # Fire software hold-repeat steps while volume button stays pressed
+            if held:
+                now = time.monotonic()
+                for code in list(held.keys()):
+                    if now >= held[code]:
+                        apply_key(code, devs, guard)
+                        held[code] = time.monotonic() + REPEAT_INTERVAL_S
+
+            # Periodically re-arm MT6369 Lineout/Headset Volume after DAPM POST_PMD
+            now = time.monotonic()
+            if now >= next_guard:
+                prev_ready = guard.ready
+                if guard.tick() or (guard.ready != prev_ready):
+                    write_status(devs, guard, last_vol)
+                next_guard = now + GUARD_POLL_S
+    finally:
+        guard.close()
+        for fd, _, _, _, _ in devs:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

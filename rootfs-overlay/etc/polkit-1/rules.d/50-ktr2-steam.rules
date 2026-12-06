@@ -1,0 +1,9 @@
+polkit.addRule(function(action, subject) {
+    if (subject.user === "ktr2" && (
+        action.id.indexOf("org.freedesktop.NetworkManager.") === 0 ||
+        action.id.indexOf("org.freedesktop.UPower.") === 0 ||
+        action.id.indexOf("org.bluez.") === 0
+    )) {
+        return polkit.Result.YES;
+    }
+});

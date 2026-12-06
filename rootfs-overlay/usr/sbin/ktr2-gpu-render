@@ -1,0 +1,53 @@
+#!/bin/busybox sh
+# Explicit GPU capability/render check. Boot never invokes this command.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+status_file=/run/ktr2/gpu.status
+case "${1:-}" in
+    --status)
+        if [ -r "$status_file" ]; then
+            cat "$status_file"
+        else
+            echo 'gpu status is unavailable; rootfs startup has not completed' >&2
+            exit 1
+        fi
+        ;;
+    --test)
+        gpu_node=""
+        if [ -c /dev/mali0 ]; then
+            gpu_node=/dev/mali0
+        else
+            for render in /dev/dri/renderD*; do
+                [ -c "$render" ] || continue
+                gpu_node="$render"
+                break
+            done
+        fi
+        [ -n "$gpu_node" ] || { echo 'No Mali or DRM render node is present' >&2; exit 1; }
+        mkdir -p /run/ktr2 || exit 1
+        log=/run/ktr2/gpu-render-test.log
+        : > "$log"
+        if command -v eglinfo >/dev/null 2>&1; then
+            eglinfo -B > "$log" 2>&1 || exit 1
+        elif command -v vulkaninfo >/dev/null 2>&1; then
+            vulkaninfo --summary > "$log" 2>&1 || exit 1
+        else
+            echo 'No EGL/Vulkan diagnostic executable is installed' >&2
+            exit 2
+        fi
+        if grep -Eiq 'llvmpipe|softpipe|software rasterizer|swiftshader|lavapipe' "$log"; then
+            echo 'GPU test selected a software renderer; hardware rendering is not verified' >&2
+            exit 1
+        fi
+        if ! grep -Eiq 'mali|arm|panfrost|panthor|mediatek|gpu' "$log"; then
+            echo 'GPU test produced no hardware renderer identity' >&2
+            exit 1
+        fi
+        cat "$log"
+        echo "gpu_node=$gpu_node"
+        echo 'hardware_gpu_render=verified-by-userspace-diagnostic'
+        ;;
+    *)
+        echo 'Usage: ktr2-gpu-render --status | --test' >&2
+        exit 2
+        ;;
+esac

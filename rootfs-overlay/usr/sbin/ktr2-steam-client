@@ -1,0 +1,449 @@
+#!/bin/busybox sh
+# Steam's library search path belongs only to the client, never gamescope.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+BB=/bin/busybox
+[ "$($BB id -u)" = 1000 ] || { echo 'Steam requires UID 1000' >&2; exit 1; }
+STEAM_HOME="${STEAM_HOME:-/run/media/steam/home/ktr2}"
+STEAM_ROOT="${STEAM_ROOT:-$STEAM_HOME/.local/share/Steam}"
+steam_bin="$STEAM_ROOT/steamrtarm64/steam"
+[ -x "$steam_bin" ] && [ -w "$STEAM_ROOT" ] || {
+    echo 'Writable native ARM64 Steam installation is unavailable' >&2
+    exit 1
+}
+export HOME="$STEAM_HOME" STEAM_ROOT
+# Steam requires $HOME/.steam/{steam,root,sdk64,sdkarm64} symlinks to locate its data dir
+# and native ARM64 steamclient.so for Proton Experimental (ARM64) lsteamclient.so.
+$BB mkdir -p "$STEAM_HOME/.steam" 2>/dev/null || true
+$BB ln -sfn "$STEAM_ROOT" "$STEAM_HOME/.steam/steam" 2>/dev/null || true
+$BB ln -sfn "$STEAM_ROOT" "$STEAM_HOME/.steam/root" 2>/dev/null || true
+$BB ln -sfn "$STEAM_ROOT/steamrtarm64" "$STEAM_HOME/.steam/sdk64" 2>/dev/null || true
+$BB ln -sfn "$STEAM_ROOT/linuxarm64" "$STEAM_HOME/.steam/sdkarm64" 2>/dev/null || true
+
+# Auto-provision bwrap-free Proton ARM64 Direct compatibility tool so Windows games
+# launch via Valve's native Proton Experimental/11.0 (ARM64) + FEX WoW64/ARM64EC
+# on Q10's stock 6.1 kernel (which lacks CONFIG_USER_NS/CONFIG_PID_NS for pressure-vessel).
+PROTON_DIRECT_DIR="$STEAM_ROOT/compatibilitytools.d/Proton-ARM64-Direct"
+$BB mkdir -p "$PROTON_DIRECT_DIR" 2>/dev/null || true
+if [ ! -f "$PROTON_DIRECT_DIR/compatibilitytool.vdf" ]; then
+    cat > "$PROTON_DIRECT_DIR/compatibilitytool.vdf" <<'EOF'
+"compatibilitytools"
+{
+  "compat_tools"
+  {
+    "Proton-ARM64-Direct"
+    {
+      "install_path" "."
+      "display_name" "Proton ARM64 (Direct / Q10)"
+      "from_oslist"  "windows"
+      "to_oslist"    "linux"
+    }
+  }
+}
+EOF
+fi
+if [ ! -f "$PROTON_DIRECT_DIR/toolmanifest.vdf" ]; then
+    cat > "$PROTON_DIRECT_DIR/toolmanifest.vdf" <<'EOF'
+"manifest"
+{
+  "version" "2"
+  "commandline" "/proton-direct %verb%"
+  "use_sessions" "1"
+  "compatmanager_layer_name" "proton"
+}
+EOF
+fi
+cat > "$PROTON_DIRECT_DIR/proton-direct" <<'EOF'
+#!/bin/sh
+ulimit -n 524288 2>/dev/null || ulimit -n 65536 2>/dev/null || true
+STEAM_ROOT="${STEAM_COMPAT_CLIENT_INSTALL_PATH:-/run/media/steam/home/ktr2/.local/share/Steam}"
+HOME_DIR="${HOME:-/run/media/steam/home/ktr2}"
+mkdir -p "$HOME_DIR/.steam" 2>/dev/null || true
+ln -sfn "$STEAM_ROOT/linuxarm64" "$HOME_DIR/.steam/sdkarm64" 2>/dev/null || true
+PROTON_DIR=""
+for cand in \
+    "$STEAM_ROOT/steamapps/common/Proton Experimental (ARM64)" \
+    "$STEAM_ROOT/steamapps/common/Proton 11.0 (ARM64)"; do
+    if [ -x "$cand/proton" ] && [ -x "$cand/files/bin-arm64/wine" ]; then
+        PROTON_DIR="$cand"
+        break
+    fi
+done
+if [ -z "$PROTON_DIR" ]; then
+    echo "Proton-ARM64-Direct: No installed ARM64 Proton found under $STEAM_ROOT/steamapps/common" >&2
+    exit 1
+fi
+export VK_DRIVER_FILES="/opt/ktr2/panvk/icd/panfrost_icd.aarch64.json"
+EXTRA_LIBS="/opt/ktr2/panvk/lib:$STEAM_ROOT/linuxarm64:$STEAM_ROOT/steamrtarm64:/opt/ktr2/gamescope-runtime/lib/aarch64-linux-gnu:/opt/ktr2/steam-deps/lib:/usr/lib/aarch64-linux-gnu"
+export LD_LIBRARY_PATH="${EXTRA_LIBS}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PANVK_WSI_SW_CACHED=1
+export PANVK_KBASE_KCPU_SYNC=1
+export PANVK_KBASE_GPU_SEMAPHORE_WAITS=1
+export PANVK_CSF_DESC_DIRTY=1
+export PANVK_CMD_SLAB_CACHE=1
+export PANVK_OVERLAP=1
+export PANVK_PRELOAD_BARRIER_TRACK=1
+export PANVK_DESC_POOL_HINT=1
+export PANVK_CS_FLUSH_USED=1
+export PROTON_NO_ESYNC=0
+export PROTON_NO_FSYNC=0
+# Allow DXVK to pipeline frames with Gamescope's nested SW WSI instead of
+# serializing game render + Gamescope composite via VK_KHR_present_wait.
+export DXVK_CONFIG="${DXVK_CONFIG:+${DXVK_CONFIG}; }dxvk.enablePresentWait = False; dxgi.maxFrameLatency = 3"
+# Route pure OpenGL games onto Mali-G615 PanVK hardware OpenGL 4.6 / GLES 3.2 via
+# Mesa Zink + Kopper Vulkan WSI instead of slow CPU llvmpipe.
+export MESA_LOADER_DRIVER_OVERRIDE=zink
+export GALLIUM_DRIVER=zink
+export LIBGL_KOPPER_DRI2=1
+# Default every PC game's Xwayland (:1) to 1280x720 (720p HD) after Steam's own
+# launch setup while keeping Steam Home UI (:0) at crisp native 1620x1080 3:2.
+if [ "${KTR2_NATIVE_1080P:-0}" != "1" ] && command -v python3 >/dev/null 2>&1; then
+    python3 - <<'PY720' 2>/dev/null || true
+import ctypes
+l = ctypes.CDLL('libX11.so.6')
+l.XOpenDisplay.restype = ctypes.c_void_p
+l.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+l.XDefaultRootWindow.restype = ctypes.c_ulong
+l.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+l.XInternAtom.restype = ctypes.c_ulong
+l.XChangeProperty.argtypes = [
+    ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+    ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+]
+l.XFlush.argtypes = [ctypes.c_void_p]
+l.XCloseDisplay.argtypes = [ctypes.c_void_p]
+d = l.XOpenDisplay(b':0')
+if d:
+    r = l.XDefaultRootWindow(d)
+    a = l.XInternAtom(d, b'GAMESCOPE_XWAYLAND_MODE_CONTROL', 0)
+    v = (ctypes.c_ulong * 4)(1, 1280, 720, 0)
+    l.XChangeProperty(d, r, a, 6, 32, 0, ctypes.byref(v), 4)
+    l.XFlush(d)
+    l.XCloseDisplay(d)
+PY720
+fi
+exec /usr/bin/python3 "$PROTON_DIR/proton" "$@"
+EOF
+$BB chmod 0755 "$PROTON_DIRECT_DIR/proton-direct" 2>/dev/null || true
+if [ ! -f "$STEAM_HOME/.steam/registry.vdf" ]; then
+    cat > "$STEAM_HOME/.steam/registry.vdf" <<'EOF'
+"Registry"
+{
+	"HKCU"
+	{
+		"Software"
+		{
+			"Valve"
+			{
+				"Steamsteamglobal"
+				{
+					"language"		"schinese"
+				}
+				"Steam"
+				{
+					"language"		"schinese"
+					"SmoothScrollWebViews"		"1"
+				}
+			}
+		}
+	}
+}
+EOF
+elif command -v python3 >/dev/null 2>&1; then
+    python3 - "$STEAM_HOME/.steam/registry.vdf" <<'PY' 2>/dev/null || true
+import re, sys
+p = sys.argv[1]
+txt = open(p, 'r', encoding='utf-8', errors='ignore').read()
+orig = txt
+if '"SmoothScrollWebViews"' in txt:
+    txt = re.sub(r'("SmoothScrollWebViews"\s+)"[^"]*"', r'\1"1"', txt)
+else:
+    m = re.search(r'(\t\t\t\t"Steam"\s*\n\t\t\t\t\{\s*\n)', txt)
+    if m:
+        txt = txt[:m.end()] + '\t\t\t\t\t"SmoothScrollWebViews"\t\t"1"\n' + txt[m.end():]
+if txt != orig:
+    open(p, 'w', encoding='utf-8').write(txt)
+PY
+fi
+# Enable Steam Low Performance Mode & Reduced Motion across all userdata profiles
+# so Steam GamepadUI disables heavy blur/animation/community card effects on Q10.
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "$STEAM_ROOT" <<'PY' 2>/dev/null || true
+import glob, os, re, sys
+steam_root = sys.argv[1]
+for lc in glob.glob(os.path.join(steam_root, 'userdata', '*', 'config', 'localconfig.vdf')):
+    txt = open(lc, 'r', encoding='utf-8', errors='ignore').read()
+    orig = txt
+    # Top-level UserLocalConfigStore boolean flags
+    for key in ('LibraryLowPerfMode', 'LibraryLowBandwidthMode', 'LibraryDisableCommunityContent'):
+        if f'"{key}"' in txt:
+            txt = re.sub(r'("' + key + r'"\s+)"[^"]*"', r'\1"1"', txt)
+        else:
+            m = re.search(r'("UserLocalConfigStore"\s*\n\{\s*\n)', txt)
+            if m:
+                txt = txt[:m.end()] + f'\t"{key}"\t\t"1"\n' + txt[m.end():]
+    # Accessibility -> ReduceMotion = 1 (SteamOS native reduce-motion toggle)
+    if '"Accessibility"' in txt:
+        if '"ReduceMotion"' in txt:
+            txt = re.sub(r'("ReduceMotion"\s+)"[^"]*"', r'\1"1"', txt)
+        else:
+            m = re.search(r'(\t"Accessibility"\s*\n\t\{\s*\n)', txt)
+            if m:
+                txt = txt[:m.end()] + '\t\t"ReduceMotion"\t\t"1"\n' + txt[m.end():]
+    else:
+        m = re.search(r'("UserLocalConfigStore"\s*\n\{\s*\n)', txt)
+        if m:
+            block = '\t"Accessibility"\n\t{\n\t\t"ReduceMotion"\t\t"1"\n\t}\n'
+            txt = txt[:m.end()] + block + txt[m.end():]
+    if txt != orig:
+        open(lc, 'w', encoding='utf-8').write(txt)
+PY
+fi
+# Seed comfortable 1.35x handheld UI scale for Q10's 1080x720 3:2 nested UI (800 logical px
+# width on the 4.5" screen, matching 2.0x at 1620x1080) and set Proton-ARM64-Direct as global default.
+if [ ! -f "$STEAM_ROOT/config/config.vdf" ]; then
+    $BB mkdir -p "$STEAM_ROOT/config" 2>/dev/null || true
+    cat > "$STEAM_ROOT/config/config.vdf" <<'EOF'
+"InstallConfigStore"
+{
+	"Software"
+	{
+		"Valve"
+		{
+			"Steam"
+			{
+				"DeckResolutionOverride"		"1280x720"
+				"SteamMachineResolutionOverride"		"1280x720"
+				"CompatToolMapping"
+				{
+					"0"
+					{
+						"name"		"Proton-ARM64-Direct"
+						"config"		""
+						"priority"		"250"
+					}
+				}
+			}
+		}
+	}
+	"UI"
+	{
+		"display"
+		{
+			"Internal: gamescope"
+			{
+				"ScaleFactor"		"1.350000"
+			}
+			"External: gamescope|||Windowed"
+			{
+				"AutoScale"		"0"
+				"ScaleFactor"		"1.350000"
+			}
+			"Current"
+			{
+				"AutoScale"		"0"
+				"ScaleFactor"		"1.350000"
+			}
+		}
+	}
+}
+EOF
+elif command -v python3 >/dev/null 2>&1; then
+    python3 - "$STEAM_ROOT" <<'PY' 2>/dev/null || true
+import glob, os, re, sys
+steam_root = sys.argv[1]
+p = os.path.join(steam_root, 'config', 'config.vdf')
+txt = open(p, 'r', encoding='utf-8', errors='ignore').read()
+orig = txt
+
+# 1. Ensure External: gamescope|||Windowed display block exists with 1.35x manual scale
+#    for 1080x720 3:2 nested Steam UI on Q10's 4.5" screen.
+if not re.search(r'"External: gamescope\|\|\|Windowed"\s*\n\s*\{', txt) and '"display"' in txt:
+    ext_block = (
+        '\t\t\t"External: gamescope|||Windowed"\n'
+        '\t\t\t{\n'
+        '\t\t\t\t"AutoScale"\t\t"0"\n'
+        '\t\t\t\t"ScaleFactor"\t\t"1.350000"\n'
+        '\t\t\t}\n'
+    )
+    txt = re.sub(
+        r'(\t\t"display"\s*\n\t\t\{\s*\n)',
+        lambda m: m.group(1) + ext_block,
+        txt,
+        count=1,
+    )
+
+# 2. Keep ScaleFactor in comfortable 1080x720 handheld range (1.15..1.65 -> 1.350000).
+#    Auto-migrates legacy 1620x1080 1.96/2.0 values and low AutoScale (<1.15) to 1.350000.
+def normalize_scale(m):
+    val = float(m.group(2))
+    return m.group(1) + ('1.350000' if (val < 1.15 or val > 1.65) else m.group(2)) + m.group(3)
+txt = re.sub(r'("ScaleFactor"\s+")([0-9.]+)(")', normalize_scale, txt)
+
+# 3. Seed global 720p (1280x720) default maximum game resolution for Q10 60 FPS
+#    desktop/PC gaming while keeping Steam Home UI at crisp native 1620x1080 3:2.
+for rkey in ('DeckResolutionOverride', 'SteamMachineResolutionOverride'):
+    if f'"{rkey}"' not in txt and '"Steam"' in txt:
+        txt = re.sub(
+            r'(\t\t\t"Steam"\s*\n\t\t\t\{\s*\n)',
+            lambda m, k=rkey: m.group(1) + f'\t\t\t\t"{k}"\t\t"1280x720"\n',
+            txt,
+            count=1,
+        )
+
+# 4. Ensure global default Proton compatibility tool (CompatToolMapping -> "0")
+#    points to Proton-ARM64-Direct, AND override Valve's priority-85 per-app
+#    proton-stable/proton-experimental whitelist entries for installed Windows games
+#    so one-click Launch works without bwrap/pressure-vessel.
+if '"CompatToolMapping"' not in txt and '"Steam"' in txt:
+    compat_block = (
+        '\t\t\t\t"CompatToolMapping"\n'
+        '\t\t\t\t{\n'
+        '\t\t\t\t\t"0"\n'
+        '\t\t\t\t\t{\n'
+        '\t\t\t\t\t\t"name"\t\t"Proton-ARM64-Direct"\n'
+        '\t\t\t\t\t\t"config"\t\t""\n'
+        '\t\t\t\t\t\t"priority"\t\t"250"\n'
+        '\t\t\t\t\t}\n'
+        '\t\t\t\t}\n'
+    )
+    txt = re.sub(
+        r'(\t\t\t"Steam"\s*\n\t\t\t\{\s*\n)',
+        lambda m: m.group(1) + compat_block,
+        txt,
+        count=1,
+    )
+
+# Find installed games that Valve auto-mapped to proton-* or native (priority 85)
+# in compat_log.txt. On Q10's stock 6.1 kernel (no CONFIG_USER_NS/bwrap and no
+# x86_64 FEX-Emu guest rootfs), x86_64 Linux native games (e.g. Celeste 504230)
+# cannot launch via FEX-Emu + SteamLinuxRuntime_soldier, so overriding both
+# proton-* and native games to Proton-ARM64-Direct (priority 250) lets Steam
+# download and run their Windows depots directly without bwrap.
+installed_ids = set()
+for mf in glob.glob(os.path.join(steam_root, 'steamapps', 'appmanifest_*.acf')):
+    m = re.search(r'appmanifest_(\d+)\.acf$', mf)
+    if m:
+        installed_ids.add(m.group(1))
+
+proton_apps = set()
+compat_log = os.path.join(steam_root, 'logs', 'compat_log.txt')
+if installed_ids and os.path.isfile(compat_log):
+    try:
+        clog = open(compat_log, 'rb').read().decode('utf-8', errors='ignore')
+        for m in re.finditer(r'Mapping AppID (\d+) to tool "([^"]+)" with priority (\d+)', clog):
+            aid, tool, prio = m.group(1), m.group(2), int(m.group(3))
+            if aid in installed_ids and prio < 100 and (tool.startswith('proton-') or tool == 'native'):
+                proton_apps.add(aid)
+            elif aid in installed_ids and tool == 'lepton':
+                proton_apps.discard(aid)
+    except Exception:
+        pass
+
+if proton_apps and '"CompatToolMapping"' in txt:
+    m_cm = re.search(r'(\t\t\t\t"CompatToolMapping"\s*\n\t\t\t\t\{\s*\n)', txt)
+    if m_cm:
+        # Extract existing CompatToolMapping block up to its closing brace
+        start = m_cm.end()
+        end = txt.find('\n\t\t\t\t}', start)
+        if end != -1:
+            existing = txt[start:end]
+            additions = []
+            for aid in sorted(proton_apps, key=int):
+                if not re.search(r'"' + re.escape(aid) + r'"\s*\n\s*\{', existing):
+                    additions.append(
+                        f'\t\t\t\t\t"{aid}"\n'
+                        f'\t\t\t\t\t{{\n'
+                        f'\t\t\t\t\t\t"name"\t\t"Proton-ARM64-Direct"\n'
+                        f'\t\t\t\t\t\t"config"\t\t""\n'
+                        f'\t\t\t\t\t\t"priority"\t\t"250"\n'
+                        f'\t\t\t\t\t}}\n'
+                    )
+            if additions:
+                txt = txt[:start] + ''.join(additions) + txt[start:]
+
+if txt != orig:
+    open(p, 'w', encoding='utf-8').write(txt)
+PY
+fi
+export SYSTEM_PATH="$PATH"
+export SYSTEM_LD_LIBRARY_PATH=/opt/ktr2/panvk/lib
+STEAM_DEPS_LIB=""
+for d in /opt/ktr2/steam-deps/lib /run/media/steam/steam-deps/lib; do
+    [ -d "$d" ] && STEAM_DEPS_LIB="${STEAM_DEPS_LIB:+$STEAM_DEPS_LIB:}$d"
+done
+export LD_LIBRARY_PATH="$STEAM_ROOT/steamrtarm64:$STEAM_ROOT/lib/aarch64-linux-gnu:$SYSTEM_LD_LIBRARY_PATH${STEAM_DEPS_LIB:+:$STEAM_DEPS_LIB}"
+runtime_bin="$STEAM_ROOT/steam-runtime-steamrt-arm64/bin"
+[ ! -d "$runtime_bin" ] || export PATH="$runtime_bin:$PATH"
+for bd in /opt/ktr2/steam-deps/bin /run/media/steam/steam-deps/bin; do
+    [ -d "$bd" ] && export PATH="$bd:$PATH"
+done
+export SDL_GAMECONTROLLER_USE_BUTTON_LABELS=0
+export SDL_GAMECONTROLLERCONFIG="19007eed4b5420436f6e74726f6c6c00,KT Controller,a:b0,b:b1,x:b2,y:b3,back:b8,start:b9,leftstick:b10,rightstick:b11,leftshoulder:b4,rightshoulder:b5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:a5,righttrigger:a4,platform:Linux,
+190000004b5420436f6e74726f6c6c00,KT Controller,a:b0,b:b1,x:b2,y:b3,back:b8,start:b9,leftstick:b10,rightstick:b11,leftshoulder:b4,rightshoulder:b5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:a5,righttrigger:a4,platform:Linux,"
+export STEAM_RUNTIME_PREFER_HOST_LIBRARIES=0
+# Allow Steam's ThreadedMangoAppAtomWorkaround to toggle GAMESCOPE_EXTERNAL_OVERLAY
+# automatically when the user moves the Quick Access Performance Overlay slider (0-4),
+# since Debian mangoapp 0.7.2 does not flip that atom on dynamic no_display reload.
+unset STEAM_DISABLE_MANGOAPP_ATOM_WORKAROUND
+# On big.LITTLE (4x A78 + 4x A55), limit Mesa software fallback to 4 threads so
+# fast A78 cores do not stall at barriers waiting on slower A55 cores, pin
+# Steam's compositor/browser to big A78 cores, and run Chromium ANGLE on Mali-G615
+# PanVK Vulkan. Keep KTR2_ALLOW_ZINK_KOPPER=0 for steamwebhelper because its
+# SDL_WINDOW_TRANSPARENT GLX composer crashes under Zink Kopper on Xwayland.
+export LP_NUM_THREADS=4
+export KTR2_BIG_CORES=1
+export KTR2_ALLOW_ZINK_KOPPER=0
+export KTR2_ANGLE_VULKAN=1
+export ANGLE_DEFAULT_PLATFORM=vulkan
+export KTR2_CHROME_EXTRA_FEATURES="V8VmFuture,V8Maglev,V8TurboFastApiCalls,DirectCompositorThreadIpc,CanvasOopRasterization"
+export KTR2_CHROME_EXTRA_ARGS="--enable-gpu-rasterization --gpu-rasterization-msaa-sample-count=0 --num-raster-threads=4 --js-flags=--max-semi-space-size=64,--no-flush-bytecode --enable-accelerated-2d-canvas --disable-renderer-accessibility --force-prefers-reduced-motion"
+# Reset affinity from gamescope's dedicated core 6 back to all 8 cores (0-7) so
+# every game launched by Steam inherits full 4xA55+4xA78 access and Proton does
+# not lock WINE_CPU_TOPOLOGY to little cores. steamwebhelper still pins itself
+# to big cores 4-7 via KTR2_BIG_CORES=1 in libktr2_sysvipc.so.
+if command -v taskset >/dev/null 2>&1; then
+    taskset -pc 0-7 "$$" >/dev/null 2>&1 || true
+fi
+# Configure Gamescope Xwayland servers BEFORE Steam launches:
+#   :0 (Steam GamepadUI) -> 1080x720 (exact 1.5x of 1620x1080, 288 PPI on 4.5" screen;
+#      cuts pixel count & MIT-SHM copy bandwidth by 56% vs 1620x1080 for smooth 60 Hz UI)
+#   :1 (PC Games)        -> 1280x720 (720p HD hardware-upscaled to 1620x1080 by Gamescope)
+if command -v python3 >/dev/null 2>&1; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ -S /tmp/.X11-unix/X0 ] && break
+        $BB sleep 0.2
+    done
+    python3 - <<'PY' 2>/dev/null || true
+import ctypes, time
+lib = ctypes.CDLL('libX11.so.6')
+lib.XOpenDisplay.restype = ctypes.c_void_p
+lib.XDefaultRootWindow.restype = ctypes.c_ulong
+lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+lib.XInternAtom.restype = ctypes.c_ulong
+lib.XChangeProperty.argtypes = [
+    ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+    ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+]
+lib.XFlush.argtypes = [ctypes.c_void_p]
+lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+dpy = lib.XOpenDisplay(b':0')
+if dpy:
+    root = lib.XDefaultRootWindow(dpy)
+    atom = lib.XInternAtom(dpy, b'GAMESCOPE_XWAYLAND_MODE_CONTROL', 0)
+    for srv, w, h in ((0, 1080, 720), (1, 1280, 720)):
+        arr = (ctypes.c_ulong * 4)(srv, w, h, 0)
+        lib.XChangeProperty(dpy, root, atom, 6, 32, 0, ctypes.byref(arr), 4)
+        lib.XFlush(dpy)
+        time.sleep(0.15)
+    lib.XCloseDisplay(dpy)
+PY
+fi
+cd "$STEAM_ROOT" || exit 1
+# Valve's steam binary exits with code 42 after applying a client update to
+# request an immediate relaunch inside the same gamescope session.
+while true; do
+    "$steam_bin" -gamepadui -steamos3 -steampal -steamdeck "$@"
+    rc=$?
+    [ "$rc" -eq 42 ] || exit "$rc"
+    $BB sleep 1
+done

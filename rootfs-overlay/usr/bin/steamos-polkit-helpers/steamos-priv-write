@@ -1,0 +1,25 @@
+#!/bin/busybox sh
+# Safe SteamOS polkit helper shim for Q10 (--no-new-privs compatible via System D-Bus).
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+BB=/bin/busybox
+
+target="${1:-}"
+val="${2:-}"
+[ -z "$val" ] && [ ! -t 0 ] && val="$($BB head -n 1 2>/dev/null || true)"
+
+case "$target" in
+    /sys/class/backlight/*/brightness|/sys/class/leds/lcd-backlight/brightness)
+        case "$val" in
+            ''|*[!0-9]*) exit 1 ;;
+        esac
+        if [ -w /sys/class/leds/lcd-backlight/brightness ]; then
+            [ "$val" -lt 20 ] && val=20
+            [ "$val" -gt 2047 ] && val=2047
+            $BB printf '%s' "$val" > /sys/class/leds/lcd-backlight/brightness 2>/dev/null && exit 0
+        fi
+        dbus-send --system --print-reply --dest=org.ktr2.Hardware1 /org/ktr2/Hardware1 \
+            org.ktr2.Hardware1.SetBrightness "uint32:$val" >/dev/null 2>&1
+        exit $?
+        ;;
+esac
+exit 0

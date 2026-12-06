@@ -1,0 +1,22 @@
+#!/bin/busybox sh
+# Explicit bounded haptic control; boot never vibrates automatically.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+BB=/bin/busybox
+case "${1:-}" in
+    --off) value=0 ;;
+    --test) value=180 ;;
+    --value)
+        value="${2:-}"
+        case "$value" in ''|*[!0-9]*) echo 'Value must be 0..255' >&2; exit 2 ;; esac
+        [ "$value" -le 255 ] || { echo 'Value must be 0..255' >&2; exit 2; }
+        ;;
+    *) echo 'Usage: ktr2-haptic --off | --test | --value 0..255' >&2; exit 2 ;;
+esac
+node=/sys/class/leds/vibrator/brightness
+[ -w "$node" ] || { echo 'vibrator LED interface is unavailable' >&2; exit 1; }
+# Always return to zero after at most one second, including normal exits.
+trap '$BB printf 0 > "$node"' EXIT HUP INT TERM
+$BB printf '%s' "$value" > "$node" || exit 1
+$BB printf 'haptic value=%s duration_max_s=1\n' "$value" > /run/ktr2/haptic.last
+[ "$value" -eq 0 ] || $BB sleep 1
+exit 0

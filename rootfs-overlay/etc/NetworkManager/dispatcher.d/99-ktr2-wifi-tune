@@ -1,0 +1,69 @@
+#!/bin/busybox sh
+# Force MTK wlan_drv_gen4m_6878 out of its association-default ePwrMode=2
+# (Param_PowerModeMax) into true ePwrMode=0 (Param_PowerModeCAM) and set
+# firmware country code to CN on every NetworkManager interface-up event.
+iface="$1"
+action="$2"
+case "$iface" in
+    wlan*) ;;
+    *) exit 0 ;;
+esac
+case "$action" in
+    up|dhcp4-change)
+        if command -v iw >/dev/null 2>&1; then
+            # wlan_drv_gen4m_6878 silently resets firmware ePwrMode=2 on every
+            # association while cfg80211 still caches ps=off. Toggling on->off
+            # bypasses cfg80211's no-op check so rdev_set_power_mgmt(false)
+            # actually reaches the driver (ePwrMode: 2 -> 0, 7x throughput).
+            iw dev "$iface" set power_save on >/dev/null 2>&1 || true
+            sleep 0.2
+            iw dev "$iface" set power_save off >/dev/null 2>&1 || true
+        fi
+        # wlan_drv_gen4m_6878 sets REGULATORY_COUNTRY_IE_IGNORE; send Google
+        # vendor command WIFI_SUBCMD_SET_COUNTRY_CODE=CN after link-up so
+        # background scans drop from 56 channels (incl. 6 GHz) to 26 CN channels.
+        if command -v python3 >/dev/null 2>&1; then
+            python3 - "$iface" >/dev/null 2>&1 <<'PY' || true
+import socket, struct, sys
+
+def nl_attr(atype, data):
+    alen = 4 + len(data)
+    pad = (4 - (alen % 4)) % 4
+    return struct.pack('HH', alen, atype) + data + b'\x00' * pad
+
+iface = sys.argv[1]
+ifidx = socket.if_nametoindex(iface)
+s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 16)
+s.settimeout(2.0)
+s.bind((0, 0))
+try:
+    payload = struct.pack('BBH', 3, 1, 0) + nl_attr(2, b'nl80211\x00')
+    s.send(struct.pack('IHHII', 16 + len(payload), 16, 5, 1, 0) + payload)
+    resp = s.recv(4096)
+    fid, off = None, 20
+    while off + 4 <= len(resp):
+        alen, atype = struct.unpack_from('HH', resp, off)
+        if alen < 4:
+            break
+        if atype == 1:
+            fid = struct.unpack_from('H', resp, off + 4)[0]
+            break
+        off += (alen + 3) & ~3
+    if fid is not None:
+        vdata = nl_attr(8, b'CN\x00')
+        attrs = (
+            nl_attr(3, struct.pack('I', ifidx))
+            + nl_attr(195, struct.pack('I', 0x001A11))
+            + nl_attr(196, struct.pack('I', 0x0006))
+            + nl_attr(197 | 0x8000, vdata)
+        )
+        payload = struct.pack('BBH', 103, 1, 0) + attrs
+        s.send(struct.pack('IHHII', 16 + len(payload), fid, 5, 2, 0) + payload)
+        s.recv(4096)
+finally:
+    s.close()
+PY
+        fi
+        ;;
+esac
+exit 0

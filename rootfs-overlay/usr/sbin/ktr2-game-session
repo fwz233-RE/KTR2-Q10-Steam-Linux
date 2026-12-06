@@ -1,0 +1,338 @@
+#!/bin/busybox sh
+# Explicit host-only Q10 session entry. Never started by init.
+# Root supervises the socket handoff; the game process is UID/GID 1000.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+BB=/bin/busybox
+RUNTIME=/run/user/1000
+SOURCE_RUNTIME=/run/user/0
+SESSION_BASE=/run/ktr2
+MDEV_POLICY='mdev policy must grant only renderD*, mali0, uinput and the controller event node to UID/GID 1000'
+
+fail() { echo "ktr2-game-session: $*" >&2; exit 1; }
+
+# Permission probes and the session use identical credentials.
+as_user() {
+    /usr/bin/setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --ambient-caps=-all --no-new-privs "$@"
+}
+
+trusted_directory() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    case "$($BB stat -c '%u:%a' "$1" 2>/dev/null)" in
+        0:700|0:711|0:755) return 0 ;;
+        *) echo "root-controlled directory required: $1"; return 1 ;;
+    esac
+}
+
+account_policy() {
+    [ -r /etc/passwd ] && [ -r /etc/group ] || { echo 'passwd/group database is unavailable'; return 1; }
+    passwd_rows="$($BB awk -F: '$3 == 1000 {print $1 ":" $4}' /etc/passwd)"
+    if [ -n "$passwd_rows" ] && [ "$passwd_rows" != 'ktr2:1000' ]; then
+        echo "UID 1000 account conflict: $passwd_rows"
+        return 1
+    fi
+    [ -n "$passwd_rows" ] || echo 'UID 1000 account is unmapped; numeric identity only'
+    group_rows="$($BB awk -F: '$3 == 1000 {print $1}' /etc/group)"
+    if [ -n "$group_rows" ] && [ "$group_rows" != ktr2 ]; then
+        echo "GID 1000 group conflict: $group_rows"
+        return 1
+    fi
+    [ -n "$group_rows" ] || echo 'GID 1000 group is unmapped; numeric identity only'
+    return 0
+}
+
+runtime_policy() {
+    mode="${1:-nested}"
+    for directory in / /run /run/user "$SESSION_BASE"; do
+        trusted_directory "$directory" || return 1
+        as_user test -x "$directory" || { echo "UID 1000 cannot traverse $directory"; return 1; }
+    done
+    [ -d "$RUNTIME" ] && [ ! -L "$RUNTIME" ] || { echo "private runtime is missing: $RUNTIME"; return 1; }
+    [ "$($BB stat -c '%u:%a' "$RUNTIME" 2>/dev/null)" = 1000:700 ] || {
+        echo "private runtime must be UID 1000 mode 700: $RUNTIME"; return 1;
+    }
+    if [ "$mode" = nested ]; then
+        [ -d "$SOURCE_RUNTIME" ] && [ ! -L "$SOURCE_RUNTIME" ] &&
+            [ "$($BB stat -c '%u:%a' "$SOURCE_RUNTIME" 2>/dev/null)" = 0:700 ] || {
+            echo "Weston runtime must be root mode 700: $SOURCE_RUNTIME"; return 1;
+        }
+    fi
+}
+
+socket_policy() {
+    source_socket=""
+    case "${WAYLAND_DISPLAY:-}" in
+        /*) [ "${WAYLAND_DISPLAY%/*}" = "$SOURCE_RUNTIME" ] || { echo 'WAYLAND_DISPLAY must name /run/user/0'; return 1; }; source_socket="$WAYLAND_DISPLAY" ;;
+        *'/'*) echo 'WAYLAND_DISPLAY must be a socket basename'; return 1 ;;
+        .|..) echo 'invalid Wayland socket basename'; return 1 ;;
+        ?*) source_socket="$SOURCE_RUNTIME/$WAYLAND_DISPLAY" ;;
+        *) for candidate in "$SOURCE_RUNTIME"/wayland-*; do [ -S "$candidate" ] && { source_socket="$candidate"; break; }; done ;;
+    esac
+    [ -n "$source_socket" ] && [ -S "$source_socket" ] || { echo 'root Weston Wayland socket is unavailable'; return 1; }
+    [ ! -L "$source_socket" ] || { echo 'Wayland socket must not be a symbolic link'; return 1; }
+    [ "$($BB stat -c '%u:%g:%a' "$source_socket" 2>/dev/null)" = 0:1000:660 ] || {
+        echo "Wayland socket must be UID 0 GID 1000 mode 660: $source_socket"; return 1;
+    }
+    SOURCE_SOCKET="$source_socket"
+}
+
+device_policy() {
+    [ -r /etc/mdev.conf ] && $BB grep -q '^# KTR2 game-session policy v1$' /etc/mdev.conf || { echo "$MDEV_POLICY (marker missing)"; return 1; }
+    controller="$($BB readlink -f /dev/input/controller)" || return 1
+    case "$controller" in
+        /dev/input/event*) suffix="${controller#/dev/input/event}"; case "$suffix" in ''|*[!0-9]*) echo 'controller must resolve to an input event node'; return 1 ;; esac ;;
+        *) echo 'controller must resolve to an input event node'; return 1 ;;
+    esac
+    render=""
+    for candidate in /dev/dri/renderD*; do [ -c "$candidate" ] && { render="$candidate"; break; }; done
+    if [ -n "$render" ]; then
+        device_nodes="$render /dev/mali0 $controller /dev/uinput"
+    elif [ -c /dev/mali0 ]; then
+        # The MT6878 kbase path may expose Mali directly without a DRM rende
+        # node; PanVK's reviewed ICD can use this device path.
+        device_nodes="/dev/mali0 $controller /dev/uinput"
+    else
+        echo 'Mali or DRM render node is unavailable'
+        return 1
+    fi
+    for node in $device_nodes; do
+        [ -c "$node" ] || { echo "required character node is unavailable: $node"; return 1; }
+        [ "$($BB stat -L -c '%g:%a' "$node" 2>/dev/null)" = 1000:660 ] || {
+            echo "runtime policy missing for $node: require GID 1000 mode 660; mdev may have reset permissions"; return 1;
+        }
+        as_user test -r "$node" && as_user test -w "$node" || { echo "UID 1000 requires read/write access: $node"; return 1; }
+    done
+    # KMS card nodes remain root-only; audio nodes (/dev/snd/*) may be shared with UID 1000.
+    for node in /dev/dri/card*; do
+        as_user test ! -r "$node" && as_user test ! -w "$node" || {
+            echo "refusing KMS access for UID 1000: $node"; return 1;
+        }
+    done
+}
+
+check() {
+    mode="${1:-nested}"
+    [ "$($BB id -u)" = 0 ] || { echo 'policy checks require root'; return 1; }
+    [ -x /usr/bin/setpriv ] || { echo 'setpriv is unavailable; cannot drop credentials safely'; return 1; }
+    account_policy || return 1
+    runtime_policy "$mode" || return 1
+    if [ "$mode" = direct ]; then
+        [ -c /dev/dri/card0 ] || { echo 'DRM KMS card0 is unavailable'; return 1; }
+        [ -x /usr/sbin/ktr2-kms-handoff ] || { echo 'ktr2-kms-handoff is unavailable'; return 1; }
+    else
+        socket_policy || return 1
+    fi
+    device_policy || return 1
+    [ -x /usr/sbin/ktr2-game-mode ] || { echo 'game-mode launcher is unavailable'; return 1; }
+    command -v dbus-run-session >/dev/null 2>&1 || { echo 'dbus-run-session is unavailable'; return 1; }
+    command -v setsid >/dev/null 2>&1 || { echo 'setsid is unavailable; cannot supervise session'; return 1; }
+    if [ "$mode" = direct ]; then
+        echo "game-session=ready uid=1000 gid=1000 card=card0 direct_kms=explicit"
+    else
+        echo "game-session=ready uid=1000 gid=1000 socket=${SOURCE_SOCKET##*/} nested=explicit"
+    fi
+}
+
+RUN_MODE="nested"
+case "${1:---check}" in
+    --check) check nested; exit $? ;;
+    --check-direct) check direct; exit $? ;;
+    --run-nested) RUN_MODE="nested" ;;
+    --run-direct) RUN_MODE="direct" ;;
+    *) echo 'Usage: ktr2-game-session --check | --check-direct | --run-nested | --run-direct' >&2; exit 2 ;;
+esac
+[ "$($BB id -u)" = 0 ] || fail "--run-$RUN_MODE requires root setup"
+check "$RUN_MODE" || fail "refusing --run-$RUN_MODE until every policy check passes"
+umask 077
+SESSION_DIR=""
+TARGET_SOCKET=""
+HANDOFF_SOCKET=""
+handoff_pid=""
+child_pid=""
+tuner_pid=""
+mounted=0
+signal_status=0
+cleanup() {
+    status=$?
+    trap - EXIT
+    trap '' INT TERM HUP
+    if [ -n "$handoff_pid" ]; then
+        kill -KILL "$handoff_pid" 2>/dev/null || true
+        wait "$handoff_pid" 2>/dev/null || true
+    fi
+    if [ -n "$tuner_pid" ]; then
+        kill -KILL "$tuner_pid" 2>/dev/null || true
+        wait "$tuner_pid" 2>/dev/null || true
+    fi
+    if [ -n "$child_pid" ]; then
+        # Kill the isolated group too: dbus/gamescope may leave descendants.
+        kill -KILL -- "-$child_pid" 2>/dev/null || true
+        kill -KILL "$child_pid" 2>/dev/null || true
+        wait "$child_pid" 2>/dev/null || true
+    fi
+    if [ "$mounted" = 1 ]; then
+        if ! umount "$TARGET_SOCKET"; then
+            echo "ktr2-game-session: cannot unmount $TARGET_SOCKET; preserving target" >&2
+            exit 1
+        fi
+    fi
+    [ -z "$TARGET_SOCKET" ] || $BB rm -f "$TARGET_SOCKET" || status=1
+    [ -z "$HANDOFF_SOCKET" ] || $BB rm -f "$HANDOFF_SOCKET" || true
+    if [ "$RUN_MODE" = direct ]; then
+        $BB rm -f /run/ktr2/weston-pm.sock 2>/dev/null || true
+    fi
+    [ -z "$SESSION_DIR" ] || $BB rmdir "$SESSION_DIR" || status=1
+    exit "$status"
+}
+on_signal() {
+    signal_status="$1"
+    [ -z "$child_pid" ] || kill -TERM -- "-$child_pid" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
+# Atomic creation below root-owned parents. UID 1000 can traverse but cannot
+# replace the directory or target. Never chmod/chown anything in user runtime,
+# nor mutate the compositor socket (Weston must provision its group itself).
+SESSION_DIR="$($BB mktemp -d "$SESSION_BASE/game-session.XXXXXX")" || fail 'cannot create session directory'
+$BB chown 1000:1000 "$SESSION_DIR" || fail 'cannot assign session runtime ownership'
+$BB chmod 700 "$SESSION_DIR" || fail 'cannot constrain session runtime ownership'
+export XDG_RUNTIME_DIR="$SESSION_DIR"
+if [ "$RUN_MODE" = direct ]; then
+    unset WAYLAND_DISPLAY
+    HANDOFF_SOCKET="$SESSION_DIR/kms-handoff.sock"
+    /usr/sbin/ktr2-kms-handoff "$HANDOFF_SOCKET" 1000 1000 30 &
+    handoff_pid=$!
+    hticks=0
+    while [ "$hticks" -lt 30 ] && [ ! -S "$HANDOFF_SOCKET" ]; do
+        $BB kill -0 "$handoff_pid" 2>/dev/null || fail 'ktr2-kms-handoff exited before socket became ready'
+        $BB sleep 0.1
+        hticks=$((hticks + 1))
+    done
+    [ -S "$HANDOFF_SOCKET" ] || fail 'ktr2-kms-handoff socket timeout'
+    export KTR2_KMS_HANDOFF_SOCK="$HANDOFF_SOCKET"
+    GAME_MODE_ARG="--run-direct"
+else
+    TARGET_SOCKET="$SESSION_DIR/wayland-ktr2-session"
+    $BB touch "$TARGET_SOCKET" || fail 'cannot create socket bind target'
+    mount --bind "$SOURCE_SOCKET" "$TARGET_SOCKET" || fail 'safe Wayland socket bind failed'
+    mounted=1
+    export WAYLAND_DISPLAY=wayland-ktr2-session
+    as_user test -S "$TARGET_SOCKET" && as_user test -w "$TARGET_SOCKET" || fail 'handoff socket is inaccessible to UID 1000'
+    GAME_MODE_ARG="--run"
+fi
+[ "$signal_status" = 0 ] || exit "$signal_status"
+# Raise open-file limit before dropping privileges so Proton esync/FEX games
+# inherit RLIMIT_NOFILE=524288 instead of the 1024 default.
+ulimit -n 524288 2>/dev/null || ulimit -n 65536 2>/dev/null || true
+# Noninteractive shells leave background children in the parent's group;
+# setsid therefore execs without forking, giving us the new session/group ID.
+setsid /usr/bin/setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --ambient-caps=-all --no-new-privs \
+    dbus-run-session -- /usr/sbin/ktr2-game-mode "$GAME_MODE_ARG" &
+child_pid=$!
+[ "$signal_status" = 0 ] || exit "$signal_status"
+# Maintain optimal big.LITTLE thread priorities and CPU isolation while the
+# session runs: gamescope-wl on A78 core 6 (-8), Chromium Renderer Main on core
+# 4 (-6), Chromium GPU Main on core 5 (-6), Compositor/Viz on 4-7 (-4), and
+# background audio/network/steam helpers offloaded to A55 little cores 0-3.
+tune_game_threads() {
+    command -v taskset >/dev/null 2>&1 || return 0
+    for pdir in /proc/[0-9]*; do
+        pid="${pdir#/proc/}"
+        [ -r "$pdir/comm" ] || continue
+        comm="$($BB cat "$pdir/comm" 2>/dev/null || true)"
+        case "$comm" in
+            weston)
+                taskset -pc 7 "$pid" >/dev/null 2>&1 || true
+                if command -v chrt >/dev/null 2>&1; then
+                    chrt -r -p 12 "$pid" >/dev/null 2>&1 || $BB renice -10 -p "$pid" >/dev/null 2>&1 || true
+                else
+                    $BB renice -10 -p "$pid" >/dev/null 2>&1 || true
+                fi
+                ;;
+            gamescope-wl)
+                taskset -apc 6 "$pid" >/dev/null 2>&1 || true
+                gs_rt=10
+                [ "$RUN_MODE" = direct ] && gs_rt=12
+                for tdir in "$pdir"/task/*; do
+                    [ -r "$tdir/comm" ] || continue
+                    tid="${tdir##*/}"
+                    tcomm="$($BB cat "$tdir/comm" 2>/dev/null || true)"
+                    case "$tcomm" in
+                        gamescope-wl|gamescope-xwm|gamescope-sdl|gamescope-prsnt|gamescope-wait)
+                            if command -v chrt >/dev/null 2>&1; then
+                                chrt -r -p "$gs_rt" "$tid" >/dev/null 2>&1 || $BB renice -10 -p "$tid" >/dev/null 2>&1 || true
+                            else
+                                $BB renice -10 -p "$tid" >/dev/null 2>&1 || true
+                            fi
+                            ;;
+                    esac
+                done
+                ;;
+            Xwayland)
+                taskset -apc 4-7 "$pid" >/dev/null 2>&1 || true
+                $BB renice -4 -p "$pid" >/dev/null 2>&1 || true
+                ;;
+            mangoapp.bin|pipewire|wireplumber|pipewire-pulse)
+                taskset -apc 0-3 "$pid" >/dev/null 2>&1 || true
+                ;;
+            steamwebhelper)
+                if [ -f /run/ktr2/game.active ] && [ ! -f /run/ktr2/ui.active ]; then
+                    taskset -apc 0-3 "$pid" >/dev/null 2>&1 || true
+                    $BB renice 0 -p "$pid" >/dev/null 2>&1 || true
+                    continue
+                fi
+                cmd="$($BB tr '\0' ' ' < "$pdir/cmdline" 2>/dev/null || true)"
+                case "$cmd" in
+                    *network.mojom*|*audio.mojom*|*storage.mojom*)
+                        taskset -apc 0-3 "$pid" >/dev/null 2>&1 || true
+                        continue
+                        ;;
+                esac
+                # Spread Steam UI across all 4 big A78 cores (4-7); weston (RT 12) and
+                # gamescope-wl (RT 10) preempt immediately when needed, avoiding single-core
+                # saturation when Renderer (>100% CPU), GPU (~80%), Browser (~60%) and
+                # Xwayland (~30%) burst simultaneously during scrolling.
+                taskset -apc 4-7 "$pid" >/dev/null 2>&1 || true
+                is_renderer=0
+                is_gpu=0
+                for tdir in "$pdir"/task/*; do
+                    [ -r "$tdir/comm" ] || continue
+                    tid="${tdir##*/}"
+                    tcomm="$($BB cat "$tdir/comm" 2>/dev/null || true)"
+                    case "$tcomm" in
+                        Compositor)
+                            is_renderer=1
+                            $BB renice -4 -p "$tid" >/dev/null 2>&1 || true
+                            ;;
+                        VizCompositorTh*)
+                            is_gpu=1
+                            $BB renice -4 -p "$tid" >/dev/null 2>&1 || true
+                            ;;
+                    esac
+                done
+                if [ "$is_renderer" -eq 1 ] || [ "$is_gpu" -eq 1 ]; then
+                    $BB renice -6 -p "$pid" >/dev/null 2>&1 || true
+                else
+                    $BB renice -4 -p "$pid" >/dev/null 2>&1 || true
+                fi
+                ;;
+        esac
+    done
+}
+(
+    $BB sleep 4
+    tune_game_threads
+    $BB sleep 8
+    tune_game_threads
+    while $BB kill -0 "$child_pid" 2>/dev/null; do
+        $BB sleep 20
+        $BB kill -0 "$child_pid" 2>/dev/null || break
+        tune_game_threads
+    done
+) >/dev/null 2>&1 &
+tuner_pid=$!
+wait "$child_pid"
+child_status=$?
+[ "$signal_status" = 0 ] || exit "$signal_status"
+exit "$child_status"

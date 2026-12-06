@@ -1,0 +1,27 @@
+# Binary images & archives (published via GitHub Releases)
+*.img
+*.simg
+*.ext4
+*.7z
+*.7z.*
+*.zip
+*.tar.gz
+*.tar.zst
+*.exe
+*.dll
+*.so
+*.so.*
+*.ko
+*.o
+*.bin
+
+# Private device calibration / logs
+BackupData/
+Readback/
+logs/
+*.log
+history.ini
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

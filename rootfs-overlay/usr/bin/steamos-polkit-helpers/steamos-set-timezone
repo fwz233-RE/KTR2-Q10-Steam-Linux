@@ -1,0 +1,8 @@
+#!/bin/busybox sh
+# SteamOS timezone helper shim for Q10 (--no-new-privs compatible via System D-Bus).
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+tz="${1:-}"
+[ -n "$tz" ] || exit 1
+dbus-send --system --print-reply --dest=org.ktr2.Hardware1 /org/ktr2/Hardware1 \
+    org.ktr2.Hardware1.SetTimezone "string:$tz" >/dev/null 2>&1
+exit $?
