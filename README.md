@@ -9,6 +9,10 @@
 </p>
 
 <p align="center">
+  <strong>简体中文</strong> · <a href="README_EN.md">English</a>
+</p>
+
+<p align="center">
   <a href="https://github.com/fwz233-RE/KTR2-Q10-Steam-Linux/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/fwz233-RE/KTR2-Q10-Steam-Linux?label=Release&color=2ea44f"></a>
   <img alt="SoC" src="https://img.shields.io/badge/SoC-MediaTek%20MT6878%20(Dimensity%207300)-1f6feb">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-Mali--G615%20(PanVK--kbase)-8957e5">
